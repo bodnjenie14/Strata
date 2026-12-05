@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -44,9 +45,14 @@ AUTOSTART_OFF = r"G:\qwen\panel\autostart-off.ps1"
 PANEL_DIR = r"G:\qwen\panel"
 LOGS_DIR = r"G:\qwen\logs"
 FOLDERS = {"models": MODELS_DIR, "data": DATA, "panel": PANEL_DIR, "logs": LOGS_DIR}
+AGENTD = "http://127.0.0.1:8097"
+AGENTD_DIR = r"G:\qwen\mcp"
+AGENTD_SCRIPT = os.path.join(AGENTD_DIR, "agentd.js")
+AGENTD_LOG = os.path.join(LOGS_DIR, "agentd.out.log")
+AGENTD_OC_LOG = os.path.join(LOGS_DIR, "opencode-agentd.log")
 DEFAULTS = {"kv": "int8", "mtp": "off", "vision": "off", "parallel": 1,
             "effort": "high", "idle": "off", "default_model": "Q8_0",
-            "default_context": 262144, "theme": "dark",
+            "default_context": 262144, "theme": "dark", "mcp_enabled": True,
             "colab_quant": "2.51", "colab_ctx": 131072,
             "colab_session": "glm53", "colab_port": 18100,
             "colab_repo": "~/colab-scripts/colab-g4-glm53",
@@ -57,7 +63,7 @@ ADV = {
     "mtp": (("off", "on"), "off"),
     "vision": (("off", "on"), "off"),
     "parallel": (("1", "2", "3", "4"), "1"),
-    "effort": (("high", "off"), "high"),
+    "effort": (("off", "low", "high", "xhigh"), "high"),
     "idle": (("off", "1", "5", "15", "30"), "off"),
 }
 IDLE_SECONDS = {"off": 0, "1": 60, "5": 300, "15": 900, "30": 1800}
@@ -304,7 +310,10 @@ def _clean_setting(key, value, model_key):
     if key in ("mtp", "vision"):
         return value if value in ("off", "on") else None
     if key == "effort":
-        return value if value in ("high", "off") else None
+        v = str(value if value is not None else "").strip().lower()
+        if v == "max":
+            v = "xhigh"
+        return v if v in ("off", "low", "high", "xhigh") else None
     if key == "parallel":
         return _whole(value, 1, 4)
     if key == "idle":
@@ -321,6 +330,17 @@ def _clean_setting(key, value, model_key):
         return v if m and v in m["ctx"] else None
     if key == "theme":
         return value if value in ("dark", "light") else None
+    if key == "mcp_enabled":
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and value in (0, 1):
+            return bool(value)
+        v = str(value if value is not None else "").strip().lower()
+        if v in ("true", "on", "1", "yes"):
+            return True
+        if v in ("false", "off", "0", "no"):
+            return False
+        return None
     if key == "colab_quant":
         v = str(value if value is not None else "")
         return v if v in ("2.51", "3.05", "4.05") else None
@@ -1170,6 +1190,171 @@ def colab_opencode():
             "model": "glm-5.3-flash-uncensored", "context": ctx}
 
 
+# --- Agent daemon bridge (G:\qwen\mcp\agentd.js on 127.0.0.1:8097) ----------
+agentd_lock = threading.Lock()
+
+
+class McpUnavailable(Exception):
+    def __init__(self, code, detail=""):
+        Exception.__init__(self, code)
+        self.code = code
+        self.detail = detail or ""
+
+
+def mcp_enabled():
+    return bool(load_settings().get("mcp_enabled", True))
+
+
+def agentd_installed():
+    return os.path.isfile(AGENTD_SCRIPT)
+
+
+def agentd_health(timeout=3):
+    try:
+        req = urllib.request.Request(AGENTD + "/health", method="GET")
+        req.add_header("Accept", "application/json")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        return data if isinstance(data, dict) else {"ok": True}
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def agentd_launch(wait=12):
+    if not agentd_installed():
+        return None, "agentd-not-installed"
+    try:
+        wait = max(3, min(20, int(wait)))
+    except (TypeError, ValueError):
+        wait = 12
+    with agentd_lock:
+        h = agentd_health(2)
+        if h is not None:
+            return h, ""
+        node = shutil.which("node") or "node"
+        try:
+            os.makedirs(LOGS_DIR, exist_ok=True)
+            out = open(AGENTD_LOG, "ab")
+        except OSError as e:
+            return None, "log-open-failed: %s" % e
+        try:
+            flags = 0
+            if os.name == "nt":
+                flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            p = subprocess.Popen([node, AGENTD_SCRIPT], cwd=AGENTD_DIR,
+                                 stdout=out, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, close_fds=True,
+                                 creationflags=flags)
+            try:
+                out.write(("\n=== agentd start %s pid=%d ===\n"
+                           % (time.strftime("%Y-%m-%d %H:%M:%S"), p.pid)).encode())
+                out.flush()
+            except OSError:
+                pass
+        except Exception as e:  # noqa: BLE001
+            return None, "spawn-failed: %s" % e
+        finally:
+            try:
+                out.close()
+            except OSError:
+                pass
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            h = agentd_health(1.5)
+            if h is not None:
+                return h, ""
+            time.sleep(0.4)
+        return None, "daemon-start-timeout"
+
+
+def mcp_http(method, subpath, body=None, timeout=15):
+    req = urllib.request.Request(AGENTD + subpath, data=body, method=method)
+    req.add_header("Accept", "application/json")
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(), (r.headers.get("Content-Type") or "application/json")
+    except urllib.error.HTTPError as e:
+        try:
+            data = e.read()
+        except Exception:  # noqa: BLE001
+            data = b'{"error":"daemon-error"}'
+        ctype = (e.headers.get("Content-Type") if e.headers else None) or "application/json"
+        return e.code, data, ctype
+    except Exception as e:  # noqa: BLE001
+        if not agentd_installed():
+            raise McpUnavailable("agentd-not-installed")
+        raise McpUnavailable("daemon-offline", str(e))
+
+
+def tail_lines(path, n=200):
+    try:
+        n = max(1, min(2000, int(n)))
+    except (TypeError, ValueError):
+        n = 200
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 128 * 1024))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    lines = text.splitlines()
+    return "\n".join(lines[-n:]) if lines else ""
+
+
+def mcp_logs_payload(n=200):
+    files = []
+    parts = []
+    for path in (AGENTD_LOG, AGENTD_OC_LOG):
+        text = tail_lines(path, n)
+        files.append({"path": path, "exists": text is not None,
+                      "lines": len(text.splitlines()) if text else 0})
+        if text:
+            parts.append("== " + path + " ==\n" + text)
+    return {"logs": "\n\n".join(parts), "files": files}
+
+
+def mcp_policies_payload():
+    home = os.path.expanduser("~")
+    out = []
+    md_files = [
+        ("claude-md", "~/.claude/CLAUDE.md", os.path.join(home, ".claude", "CLAUDE.md")),
+        ("codex-agents", "~/.codex/AGENTS.md", os.path.join(home, ".codex", "AGENTS.md")),
+    ]
+    for pid, label, path in md_files:
+        try:
+            with open(path, "rb") as f:
+                text = f.read(256 * 1024).decode("utf-8", "replace")
+        except OSError:
+            text = None
+        low = (text or "").lower()
+        managed = bool(text) and ("strata" in low) and any(
+            k in low for k in ("agentd", "delegation", "mcp"))
+        out.append({"id": pid, "label": label, "path": path,
+                    "exists": text is not None, "managed": managed,
+                    "bytes": len(text) if text is not None else 0})
+    hooks = [
+        ("claude-hooks", "Claude hooks", os.path.join(home, ".claude", "settings.json")),
+        ("codex-hooks", "Codex hooks", os.path.join(home, ".codex", "config.toml")),
+    ]
+    for pid, label, path in hooks:
+        try:
+            with open(path, "rb") as f:
+                text = f.read(256 * 1024).decode("utf-8", "replace")
+        except OSError:
+            text = None
+        low = (text or "").lower()
+        present = bool(text) and "hook" in low and ("strata" in low or "agentd" in low)
+        out.append({"id": pid, "label": label, "path": path,
+                    "exists": text is not None, "managed": present,
+                    "bytes": len(text) if text is not None else 0})
+    return {"policies": out,
+            "note": "Read-only. The enforcement toggle only affects the edit-guard hook."}
+
+
 PANEL = r"""<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
@@ -1345,6 +1530,7 @@ PANEL = r"""<!doctype html>
   .tbl th{color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.8px;font-weight:700}
   .tbl .n{text-align:right;font-variant-numeric:tabular-nums}
   .tbl tbody tr:hover{background:rgba(255,255,255,.03)}
+  .tbl tbody tr.sel{background:rgba(99,102,241,.16)}
   .tbl tr:last-child td{border-bottom:0}
   iframe{width:100%;height:680px;border:1px solid var(--line);border-radius:14px;background:#fff}
   .monmsg{color:var(--muted);font-size:13px}
@@ -1418,6 +1604,10 @@ PANEL = r"""<!doctype html>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M21 11.5a8.4 8.4 0 0 1-8.5 8.3H6l-3 2.2V11.5A8.4 8.4 0 0 1 11.5 3 8.4 8.4 0 0 1 21 11.5Z"/></svg>
       <span>Chat</span>
     </button>
+    <button class="tab rail-btn" role="tab" data-tab="agents" aria-selected="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 4v4"/><circle cx="9" cy="13" r="1"/><circle cx="15" cy="13" r="1"/><path d="M9 16h6"/><path d="m19 3 .6 1.6L21 5l-1.4.6L19 7l-.6-1.4L17 5l1.4-.4Z"/></svg>
+      <span>Agents</span>
+    </button>
     <button class="tab rail-btn" role="tab" data-tab="monitor" aria-selected="false">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
       <span>Monitor</span>
@@ -1481,7 +1671,7 @@ PANEL = r"""<!doctype html>
             <label class="fld">MTP<select id="adv-mtp"><option value="off">off</option><option value="on">on</option></select></label>
             <label class="fld">Vision<select id="adv-vision"><option value="off">off</option><option value="on">on</option></select></label>
             <label class="fld">Parallel<select id="adv-parallel"><option value="1">1</option><option value="2">2</option><option value="4">4</option></select></label>
-            <label class="fld">Effort<select id="adv-effort"><option value="high">high</option><option value="off">off</option></select></label>
+            <label class="fld">Effort<select id="adv-effort"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
             <label class="fld">Idle unload<select id="adv-idle"><option value="off">off</option><option value="1">1 min</option><option value="5">5 min</option><option value="15">15 min</option><option value="30">30 min</option></select></label>
           </div>
         </details>
@@ -1682,6 +1872,112 @@ PANEL = r"""<!doctype html>
     </div>
   </section>
 
+  <section id="view-agents" hidden>
+    <div class="card" style="margin-bottom:16px">
+      <div class="cardhead"><span>Token savings</span><span class="muted" id="ag-rollup-note" style="text-transform:none;font-weight:400"></span></div>
+      <div class="est" id="ag-rollup-chips"></div>
+      <div class="tablewrap" style="margin-top:12px"><table class="tbl">
+        <thead><tr><th>Platform</th><th class="n">Jobs</th><th class="n">In</th><th class="n">Out</th><th class="n">Reasoning</th><th class="n">Cache R/W</th><th class="n">Saved</th><th class="n">$ saved</th></tr></thead>
+        <tbody id="ag-rollup-rows"><tr><td colspan="8" class="muted">Loading token stats&hellip;</td></tr></tbody>
+      </table></div>
+    </div>
+    <div class="grid">
+      <div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Bridge</span><span class="badge" id="ag-daemon" data-s="idle">checking</span></div>
+          <div class="trow">
+            <span class="tname"><b>MCP master switch</b><br><span class="muted" style="font-size:11.5px">Allows the panel to start the daemon on demand. Off = no daemon calls.</span></span>
+            <button class="btn" id="ag-master" type="button" aria-pressed="false">Enabled</button>
+          </div>
+          <div class="kv" id="ag-bridge-kv" style="margin-top:10px"></div>
+          <p class="estnote" id="ag-how">Claude / Codex / Antigravity &#8594; MCP &#8594; daemon &#8594; persistent OpenCode server &#8594; local Strata.</p>
+          <div class="actions">
+            <button class="btn primary" id="ag-start" type="button">Start</button>
+            <button class="btn warn" id="ag-stop" type="button">Stop</button>
+            <button class="btn" id="ag-refresh" type="button">Refresh</button>
+            <span class="status" id="ag-bridge-status"></span>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Jobs</span><span class="muted" id="ag-jobs-note" style="text-transform:none;font-weight:400"></span></div>
+          <div class="tablewrap"><table class="tbl">
+            <thead><tr><th>ID</th><th>Platform</th><th>Role</th><th>Repo</th><th>Status</th><th class="n">Elapsed</th><th class="n">tok/s</th><th class="n">Ctx</th><th class="n">In/Out</th><th class="n">Saved</th><th class="n">Files</th></tr></thead>
+            <tbody id="ag-jobs"><tr><td colspan="11" class="muted">Loading jobs&hellip;</td></tr></tbody>
+          </table></div>
+          <div class="actions" style="margin-top:12px">
+            <button class="btn" id="ag-cancel-sel" type="button" disabled>Cancel selected</button>
+            <button class="btn warn" id="ag-cancel-all" type="button">Cancel all</button>
+            <span class="status" id="ag-jobs-status"></span>
+          </div>
+          <div id="ag-peek" hidden style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px">
+            <div class="cardhead" style="margin-bottom:8px"><span>Peek <span id="ag-peek-id"></span></span><span class="badge" id="ag-peek-badge" data-s="idle">--</span></div>
+            <div class="kv" id="ag-peek-meta"></div>
+            <pre id="ag-peek-log"></pre>
+            <div id="ag-peek-error-wrap" hidden>
+              <div class="cardhead" style="margin:12px 0 6px"><span>Error</span></div>
+              <pre id="ag-peek-error" style="border-color:rgba(239,68,68,.45)"></pre>
+            </div>
+            <div id="ag-peek-summary-wrap" hidden>
+              <div class="cardhead" style="margin:12px 0 6px"><span>Summary</span></div>
+              <pre id="ag-peek-summary"></pre>
+            </div>
+            <div id="ag-peek-tests-wrap" hidden>
+              <div class="cardhead" style="margin:12px 0 6px"><span>Tests</span></div>
+              <pre id="ag-peek-tests"></pre>
+            </div>
+            <div id="ag-peek-files-wrap" hidden>
+              <div class="cardhead" style="margin:12px 0 6px"><span>Files changed</span></div>
+              <pre id="ag-peek-files"></pre>
+            </div>
+            <div class="actions" style="margin-top:10px">
+              <button class="btn warn" id="ag-peek-cancel" type="button" hidden>Cancel job</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="cardhead"><span>Config</span><span class="badge" id="ag-cfg-badge" data-s="idle">loading</span></div>
+          <div class="advgrid" style="margin-top:0">
+            <label class="fld">defaultVariant<select id="ag-cfg-variant"><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max (&#8594;xhigh)</option><option value="low">low</option><option value="off">off</option></select></label>
+            <label class="fld">maxConcurrent<select id="ag-cfg-max"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></label>
+            <label class="fld">defaultWait<select id="ag-cfg-wait"><option value="true">on</option><option value="false">off</option></select></label>
+            <label class="fld">enforceEdits<select id="ag-cfg-enforce"><option value="true">on</option><option value="false">off</option></select></label>
+          </div>
+          <div class="actions">
+            <button class="btn primary" id="ag-cfg-save" type="button">Save config</button>
+            <span class="status" id="ag-cfg-status"></span>
+          </div>
+          <p class="estnote">Queueing holds jobs while Strata's parallel slots are busy. maxConcurrent caps how many daemon jobs run at once; Strata serves the slots itself.</p>
+        </div>
+      </div>
+
+      <div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Clients</span><span class="muted" id="ag-clients-status" style="text-transform:none;font-weight:400"></span></div>
+          <div id="ag-clients"><p class="estnote">Loading clients&hellip;</p></div>
+          <div class="actions" style="margin-top:12px">
+            <button class="btn" id="ag-clients-all" type="button">Register all</button>
+          </div>
+          <pre id="ag-install-out" hidden></pre>
+          <p class="estnote">Each install only writes that app's MCP config; backups are kept. Nothing is installed system-wide.
+          Each client is tagged so its token savings are counted per platform.</p>
+        </div>
+
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Policies</span><span class="muted" style="text-transform:none;font-weight:400">read-only</span></div>
+          <div id="ag-policies"><p class="estnote">Checking policy files&hellip;</p></div>
+          <p class="estnote">The enforceEdits toggle only affects the edit-guard hook; these files are not edited from here.</p>
+        </div>
+
+        <div class="card">
+          <div class="cardhead"><span>Logs</span><span class="muted" style="text-transform:none;font-weight:400">last 60</span></div>
+          <pre id="ag-logs">(no agent logs yet)</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <section id="view-monitor" hidden>
     <div class="card" id="monplaceholder"><div class="monmsg" id="monmsg">No model is running. Start one on the Models tab.</div></div>
     <div id="monlive" hidden>
@@ -1752,7 +2048,7 @@ PANEL = r"""<!doctype html>
             <label class="fld">MTP<select id="set-mtp"><option value="off">off</option><option value="on">on</option></select></label>
             <label class="fld">Vision<select id="set-vision"><option value="off">off</option><option value="on">on</option></select></label>
             <label class="fld">Parallel<select id="set-parallel"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></label>
-            <label class="fld">Effort<select id="set-effort"><option value="high">high</option><option value="off">off</option></select></label>
+            <label class="fld">Effort<select id="set-effort"><option value="off">off</option><option value="low">low</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
             <label class="fld">Idle unload<select id="set-idle"><option value="off">off</option><option value="60">1 min</option><option value="300">5 min</option><option value="900">15 min</option><option value="1800">30 min</option></select></label>
           </div>
           <p class="estnote">Used when a start request does not name them.</p>
@@ -1818,16 +2114,21 @@ PANEL = r"""<!doctype html>
 (() => {
   const $ = (id) => document.getElementById(id);
   let models = [], sel = null, ctxSel = 262144, currentTab = "models", sparkData = [], colabTimer = null;
+  let agentsTimer = null, agentsLogTimer = null, agOn = true, agHealth = null,
+      agErr = "", agJobs = [], agSel = null, agPeek = null, agCfg = null,
+      agClientsData = null, agBusy = false, agDeepLoaded = false, agRefreshing = false,
+      agStats = null, agStatsErr = "";
   const kb = (v) => (v >= 1048576 ? "1M" : Math.round(v / 1024) + "K");
 
   function setTab(name) {
     currentTab = name;
-    const titles = { models: "Models", colab: "GLM Cloud", chat: "Chat", monitor: "Monitor", settings: "Settings", getmore: "Get more" };
+    const titles = { models: "Models", colab: "GLM Cloud", chat: "Chat", agents: "Agents", monitor: "Monitor", settings: "Settings", getmore: "Get more" };
     document.title = "BoDsAiPaNeL - " + (titles[name] || name);
     for (const b of document.querySelectorAll(".tab")) b.setAttribute("aria-selected", String(b.dataset.tab === name));
     $("view-models").hidden = name !== "models";
     $("view-colab").hidden = name !== "colab";
     $("view-chat").hidden = name !== "chat";
+    $("view-agents").hidden = name !== "agents";
     $("view-monitor").hidden = name !== "monitor";
     $("view-settings").hidden = name !== "settings";
     $("view-getmore").hidden = name !== "getmore";
@@ -1836,6 +2137,14 @@ PANEL = r"""<!doctype html>
       if (!colabTimer) colabTimer = setInterval(() => { if (currentTab === "colab") refreshColabStatus(); }, 3000);
     } else if (colabTimer) {
       clearInterval(colabTimer); colabTimer = null;
+    }
+    if (name === "agents") {
+      loadAgentsPage();
+      if (!agentsTimer) agentsTimer = setInterval(() => { if (currentTab === "agents") refreshAgents(); }, 2000);
+      if (!agentsLogTimer) agentsLogTimer = setInterval(() => { if (currentTab === "agents") refreshAgentLogs(); }, 4000);
+    } else {
+      if (agentsTimer) { clearInterval(agentsTimer); agentsTimer = null; }
+      if (agentsLogTimer) { clearInterval(agentsLogTimer); agentsLogTimer = null; }
     }
     if (name === "monitor") pollMonitor();
     if (name === "models") refresh();
@@ -3195,6 +3504,685 @@ PANEL = r"""<!doctype html>
     $("colab-oc-status").textContent = ok ? "Copied." : "Copy failed - select the text.";
   };
 
+  const AG_STATES = { running: "generating", queued: "queued", done: "ok", error: "bad", cancelled: "warn" };
+  const AG_CLIENTS = [["claude", "Claude Code"], ["codex", "Codex CLI"], ["antigravity", "Antigravity"]];
+
+  function agBadgeState(s) { return AG_STATES[s] || "idle"; }
+  function agShortId(id) { const s = String(id || ""); return s.length > 10 ? s.slice(0, 8) + "\u2026" : (s || "--"); }
+  function agErrText(e) { return String((e && e.message) || e || "error"); }
+  function agFriendly(code) {
+    if (code === "mcp-disabled") return "MCP is disabled in the master switch.";
+    if (code === "agentd-not-installed") return "Agent daemon is not installed (G:\\qwen\\mcp\\agentd.js is missing).";
+    if (code === "daemon-offline") return "Agent daemon is not running. Press Start, or it starts on the next health check.";
+    if (code === "daemon-start-timeout") return "The daemon did not answer within 12 s - check G:\\qwen\\logs\\agentd.out.log.";
+    return code || "Agent daemon is unreachable.";
+  }
+  function durText(v) {
+    if (v == null || isNaN(v)) return "--";
+    const n = Math.max(0, Math.round(Number(v)));
+    if (n < 60) return n + "s";
+    if (n < 3600) return Math.floor(n / 60) + "m " + String(n % 60).padStart(2, "0") + "s";
+    return Math.floor(n / 3600) + "h " + String(Math.floor((n % 3600) / 60)).padStart(2, "0") + "m";
+  }
+  function tokText(v) {
+    if (v == null || isNaN(v)) return "--";
+    const n = Number(v);
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + "M";
+    if (n >= 1024) return Math.round(n / 1024) + "K";
+    return String(Math.round(n));
+  }
+  function repoName(p) {
+    const s = String(p || "");
+    const bits = s.split(/[\\/]/).filter(Boolean);
+    return bits.length ? bits[bits.length - 1] : (s || "--");
+  }
+  function agNum(v) {
+    if (v == null || v === "" || isNaN(Number(v))) return null;
+    return Number(v);
+  }
+  function usdText(v) {
+    if (v == null || isNaN(Number(v))) return "--";
+    return "$" + Number(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+  }
+  function agPlatform(j) {
+    const p = String((j && j.platform) || "unknown").toLowerCase();
+    return (p === "claude" || p === "codex" || p === "antigravity") ? p : "unknown";
+  }
+  function agPlatformLabel(p) {
+    return p === "claude" ? "Claude" : p === "codex" ? "Codex" : p === "antigravity" ? "AG" : "?";
+  }
+  function agHasTokens(x) {
+    return !!(x && ((x.tokens && typeof x.tokens === "object") ||
+      x.input != null || x.output != null || x.reasoning != null));
+  }
+  function agTokensOf(x) {
+    const t = (x && x.tokens && typeof x.tokens === "object") ? x.tokens : {};
+    const pick = (k) => {
+      const v = t[k] != null ? t[k] : (x ? x[k] : null);
+      const n = agNum(v);
+      return n == null ? 0 : n;
+    };
+    return { input: pick("input"), output: pick("output"), reasoning: pick("reasoning"),
+             cache_read: pick("cache_read"), cache_write: pick("cache_write"),
+             fresh: pick("fresh"), total: pick("total") };
+  }
+  function agEmptyAgg() {
+    return { jobs: 0, input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0,
+             fresh: 0, total: 0, tokens_saved: 0, saved_usd: 0 };
+  }
+  function agAddAgg(a, x) {
+    const t = agTokensOf(x);
+    a.jobs += 1;
+    for (const k in t) a[k] += t[k];
+    a.tokens_saved += agNum(x && x.tokens_saved) == null ? 0 : Number(x.tokens_saved);
+    a.saved_usd += agNum(x && x.saved_usd) == null ? 0 : Number(x.saved_usd);
+  }
+  function agStatsTotals() {
+    const st = agStats || {};
+    const src = (st.totals && typeof st.totals === "object") ? st.totals : null;
+    if (src) {
+      const agg = agEmptyAgg();
+      agg.jobs = agNum(src.jobs) == null ? 0 : Number(src.jobs);
+      const t = agTokensOf(src);
+      for (const k in t) agg[k] = t[k];
+      agg.tokens_saved = agNum(src.tokens_saved) == null ? 0 : Number(src.tokens_saved);
+      agg.saved_usd = agNum(src.saved_usd) == null ? 0 : Number(src.saved_usd);
+      return { agg: agg, fromJobs: false };
+    }
+    const agg = agEmptyAgg();
+    for (const j of agJobs) agAddAgg(agg, j);
+    return { agg: agg, fromJobs: true };
+  }
+  function agStatsPlatforms() {
+    const out = { claude: agEmptyAgg(), codex: agEmptyAgg(),
+                  antigravity: agEmptyAgg(), unknown: agEmptyAgg() };
+    const st = agStats || {};
+    const src = (st.by_platform && typeof st.by_platform === "object") ? st.by_platform : null;
+    if (src) {
+      for (const k in out) {
+        const v = src[k];
+        if (!v || typeof v !== "object") continue;
+        const a = out[k];
+        a.jobs = agNum(v.jobs) == null ? 0 : Number(v.jobs);
+        const t = agTokensOf(v);
+        for (const f in t) a[f] = t[f];
+        a.tokens_saved = agNum(v.tokens_saved) == null ? 0 : Number(v.tokens_saved);
+        a.saved_usd = agNum(v.saved_usd) == null ? 0 : Number(v.saved_usd);
+      }
+      return out;
+    }
+    for (const j of agJobs) agAddAgg(out[agPlatform(j)], j);
+    return out;
+  }
+  function agChip(box, label, value) {
+    const el = document.createElement("div"); el.className = "echip";
+    const k = document.createElement("span"); k.textContent = label;
+    const v = document.createElement("b"); v.textContent = value;
+    el.appendChild(k); el.appendChild(v); box.appendChild(el);
+  }
+  function renderAgRollup() {
+    const box = $("ag-rollup-chips"), rows = $("ag-rollup-rows"), note = $("ag-rollup-note");
+    if (!box || !rows) return;
+    box.innerHTML = "";
+    if (!agOn) {
+      note.textContent = "";
+      rows.innerHTML = '<tr><td colspan="8" class="muted">' + escH(agFriendly("mcp-disabled")) + "</td></tr>";
+      return;
+    }
+    const t = agStatsTotals();
+    const a = t.agg;
+    const why = agStatsErr || agErr;
+    note.textContent = t.fromJobs
+      ? ("counted from listed jobs" + (why ? " - stats unavailable: " + agFriendly(why) : ""))
+      : (agStats && agStats.since ? "since " + String(agStats.since) : "");
+    agChip(box, "Jobs", fmtN(a.jobs));
+    agChip(box, "Tokens in", fmtN(a.input));
+    agChip(box, "Tokens out", fmtN(a.output));
+    agChip(box, "Reasoning", fmtN(a.reasoning));
+    agChip(box, "Cache R/W", fmtN(a.cache_read) + " / " + fmtN(a.cache_write));
+    agChip(box, "Tokens saved", fmtN(a.tokens_saved));
+    agChip(box, "$ saved", usdText(a.saved_usd));
+    if (t.fromJobs && !agJobs.length) {
+      rows.innerHTML = '<tr><td colspan="8" class="muted">' +
+        escH(why ? agFriendly(why) : "No agent jobs yet.") + "</td></tr>";
+      return;
+    }
+    const by = agStatsPlatforms();
+    const order = [["claude", "Claude"], ["codex", "Codex"],
+                   ["antigravity", "Antigravity"], ["unknown", "Unknown"]];
+    rows.innerHTML = order.map(([k, label]) => {
+      const p = by[k] || agEmptyAgg();
+      return "<tr><td>" + escH(label) + '</td><td class="n">' + fmtN(p.jobs) +
+        '</td><td class="n">' + fmtN(p.input) + '</td><td class="n">' + fmtN(p.output) +
+        '</td><td class="n">' + fmtN(p.reasoning) + '</td><td class="n">' +
+        fmtN(p.cache_read) + " / " + fmtN(p.cache_write) + '</td><td class="n">' +
+        fmtN(p.tokens_saved) + '</td><td class="n">' + escH(usdText(p.saved_usd)) + "</td></tr>";
+    }).join("");
+  }
+  function agFiles(j) {
+    if (!j) return null;
+    if (typeof j.files_count === "number") return j.files_count;
+    if (typeof j.files === "number") return j.files;
+    if (Array.isArray(j.files)) return j.files.length;
+    if (Array.isArray(j.files_changed)) return j.files_changed.length;
+    return null;
+  }
+  function agJobsOf(d) {
+    if (Array.isArray(d)) return d;
+    if (d && Array.isArray(d.jobs)) return d.jobs;
+    if (d && Array.isArray(d.items)) return d.items;
+    return [];
+  }
+  function listText(v) {
+    if (v == null) return "";
+    if (Array.isArray(v)) {
+      return v.map((x) => typeof x === "string" ? x
+        : ((x && (x.path || x.name || x.test || x.title)) || JSON.stringify(x))).join("\n");
+    }
+    if (typeof v === "object") return JSON.stringify(v, null, 1);
+    return String(v);
+  }
+
+  function renderAgMaster() {
+    const b = $("ag-master");
+    if (!b) return;
+    b.textContent = agOn ? "Enabled" : "Disabled";
+    b.setAttribute("aria-pressed", String(agOn));
+    b.title = agOn ? "Click to turn the MCP bridge off" : "Click to let the panel start the daemon on demand";
+    const badge = $("ag-daemon");
+    if (!agOn) { badge.dataset.s = "warn"; badge.textContent = "disabled"; }
+    else if (agHealth) { badge.dataset.s = "ok"; badge.textContent = "online"; }
+    else if (agErr === "agentd-not-installed") { badge.dataset.s = "bad"; badge.textContent = "not installed"; }
+    else if (agErr) { badge.dataset.s = "idle"; badge.textContent = "offline"; }
+    else { badge.dataset.s = "idle"; badge.textContent = "checking"; }
+  }
+
+  function renderAgBridge() {
+    renderAgMaster();
+    const kv = $("ag-bridge-kv");
+    if (!agOn) {
+      kvRows(kv, [["Daemon", "disabled"], ["Detail", "MCP is off; nothing was stopped."]]);
+      $("ag-bridge-status").textContent = "";
+      return;
+    }
+    if (!agHealth) {
+      kvRows(kv, [["Daemon", "offline"], ["Detail", agFriendly(agErr)]]);
+      $("ag-bridge-status").textContent = "";
+      return;
+    }
+    const s = agHealth.strata || {}, o = agHealth.opencode || {}, q = agHealth.queue || {};
+    kvRows(kv, [
+      ["Strata", (s.up ? "up" : "down") + (s.model ? " - " + String(s.model) : "") +
+                 (s.context ? " - " + tokText(s.context) : "")],
+      ["OpenCode", (o.up ? "up" : "down") + (o.port ? " - port " + o.port : "") +
+                   (o.pid != null ? " - pid " + o.pid : "")],
+      ["Queue", (q.queued != null ? q.queued : 0) + " queued / " + (q.running != null ? q.running : 0) +
+               " running / " + (q.max != null ? q.max : "--") + " max"]
+    ]);
+    $("ag-bridge-status").textContent = "";
+  }
+
+  function renderAgJobs() {
+    const body = $("ag-jobs");
+    if (!body) return;
+    $("ag-jobs-note").textContent = agJobs.length ? agJobs.length + " recent" : "";
+    if (!agOn) {
+      body.innerHTML = '<tr><td colspan="11" class="muted">' + escH(agFriendly("mcp-disabled")) + "</td></tr>";
+    } else if (!agJobs.length) {
+      const msg = agErr ? agFriendly(agErr)
+        : "No agent jobs yet. Jobs appear here when Claude, Codex or Antigravity delegates a task through the MCP daemon.";
+      body.innerHTML = '<tr><td colspan="11" class="muted">' + escH(msg) + "</td></tr>";
+    } else {
+      body.innerHTML = agJobs.map((j) => {
+        const st = String(j.status || "queued");
+        const f = agFiles(j);
+        const plat = agPlatform(j);
+        const tk = agTokensOf(j);
+        const saved = agNum(j.tokens_saved);
+        const inout = agHasTokens(j) ? tokText(tk.input) + " / " + tokText(tk.output) : "--";
+        return '<tr data-job="' + escH(j.id) + '"' + (j.id === agSel ? ' class="sel"' : "") + ">" +
+          "<td>" + escH(agShortId(j.id)) + "</td>" +
+          '<td><span class="badge" data-s="idle">' + escH(agPlatformLabel(plat)) + "</span></td>" +
+          "<td>" + escH(j.role || "--") + "</td>" +
+          "<td>" + escH(repoName(j.repo)) + "</td>" +
+          '<td><span class="badge" data-s="' + agBadgeState(st) + '">' + escH(st) + "</span></td>" +
+          '<td class="n">' + escH(durText(j.elapsed_s)) + "</td>" +
+          '<td class="n">' + escH(fmtN(j.tok_s_now, 1) + " / " + fmtN(j.tok_s_peak, 1)) + "</td>" +
+          '<td class="n">' + escH(tokText(j.context_tokens) + " / " + tokText(j.context_max)) + "</td>" +
+          '<td class="n">' + escH(inout) + "</td>" +
+          '<td class="n">' + escH(saved == null ? "--" : tokText(saved)) + "</td>" +
+          '<td class="n">' + escH(f == null ? "--" : String(f)) + "</td></tr>";
+      }).join("");
+      body.querySelectorAll("tr[data-job]").forEach((tr) => {
+        tr.style.cursor = "pointer";
+        tr.onclick = () => openAgentPeek(tr.dataset.job);
+      });
+    }
+    const cur = agJobs.find((j) => j.id === agSel);
+    $("ag-cancel-sel").disabled = !(cur && (cur.status === "queued" || cur.status === "running"));
+  }
+
+  function renderAgentPeek() {
+    const box = $("ag-peek");
+    if (!agSel) { box.hidden = true; return; }
+    box.hidden = false;
+    const d = agPeek || {};
+    const j = d.job || d;
+    const st = String(j.status || "queued");
+    $("ag-peek-id").textContent = agShortId(agSel);
+    const badge = $("ag-peek-badge");
+    badge.dataset.s = agBadgeState(st); badge.textContent = st;
+    const tk = agTokensOf(j);
+    const hasTok = agHasTokens(j);
+    const savedTok = agNum(j.tokens_saved);
+    const plat = agPlatform(j);
+    let variant = j.variant ? String(j.variant) : "--";
+    if (j.engine_variant && String(j.engine_variant) !== String(j.variant || "")) {
+      variant += " (engine " + String(j.engine_variant) + ")";
+    }
+    kvRows($("ag-peek-meta"), [
+      ["Platform", agPlatformLabel(plat) + " (" + plat + ")"],
+      ["Variant", variant],
+      ["Role", j.role || "--"], ["Repo", j.repo || "--"],
+      ["Elapsed", durText(j.elapsed_s)],
+      ["tok/s", (j.tok_s_now == null ? "--" : fmtN(j.tok_s_now, 1)) + " now / " +
+                (j.tok_s_peak == null ? "--" : fmtN(j.tok_s_peak, 1)) + " peak"],
+      ["Context", tokText(j.context_tokens) + " / " + tokText(j.context_max)],
+      ["Tokens in", hasTok ? fmtN(tk.input) : "--"],
+      ["Tokens out", hasTok ? fmtN(tk.output) : "--"],
+      ["Reasoning", hasTok ? fmtN(tk.reasoning) : "--"],
+      ["Cache read", hasTok ? fmtN(tk.cache_read) : "--"],
+      ["Cache write", hasTok ? fmtN(tk.cache_write) : "--"],
+      ["Fresh", hasTok ? fmtN(tk.fresh) : "--"],
+      ["Total tokens", hasTok ? fmtN(tk.total || (tk.input + tk.output + tk.reasoning)) : "--"],
+      ["Tokens saved", savedTok == null ? "--" : fmtN(savedTok)],
+      ["$ saved", j.saved_usd == null ? "--" : usdText(j.saved_usd)],
+      ["Summary", j.summary_head || j.summary || "--"]
+    ]);
+    const log = d.log != null ? d.log : (d.tail != null ? d.tail
+      : (d.peek != null ? d.peek : (j.log != null ? j.log : j.output)));
+    $("ag-peek-log").textContent = (typeof log === "string" && log.trim()) ? log : "(no output yet)";
+    const err = d.error || j.error || "";
+    $("ag-peek-error-wrap").hidden = !err;
+    if (err) $("ag-peek-error").textContent = String(err);
+    const summary = d.summary || d.result || j.summary || j.result || "";
+    $("ag-peek-summary-wrap").hidden = !summary;
+    if (summary) $("ag-peek-summary").textContent = typeof summary === "string" ? summary : JSON.stringify(summary, null, 1);
+    const tests = listText(d.tests || d.test_output || j.tests || j.test_output || "");
+    $("ag-peek-tests-wrap").hidden = !tests;
+    if (tests) $("ag-peek-tests").textContent = tests;
+    const files = listText(d.files_changed || d.files || j.files_changed || j.files || []);
+    $("ag-peek-files-wrap").hidden = !files;
+    if (files) $("ag-peek-files").textContent = files;
+    const cancel = $("ag-peek-cancel");
+    cancel.hidden = !(st === "queued" || st === "running");
+    cancel.disabled = !!agBusy;
+  }
+
+  async function openAgentPeek(id) {
+    if (!id) return;
+    agSel = id;
+    renderAgJobs();
+    try {
+      agPeek = await api("/api/mcp/jobs/" + encodeURIComponent(id) + "/peek?tail=200");
+    } catch (e) {
+      agPeek = { error: agFriendly(agErrText(e)) };
+    }
+    renderAgentPeek();
+  }
+
+  async function refreshAgents() {
+    if (currentTab !== "agents" || agRefreshing || document.hidden) return;
+    agRefreshing = true;
+    try {
+      if (!agOn) {
+        agHealth = null; agErr = ""; agJobs = []; agPeek = null;
+        agStats = null; agStatsErr = "";
+        renderAgBridge(); renderAgJobs(); renderAgRollup(); renderAgentPeek();
+        return;
+      }
+      try {
+        agHealth = await api("/api/mcp/health");
+        agErr = "";
+      } catch (e) {
+        agHealth = null;
+        agErr = agErrText(e);
+      }
+      try {
+        const d = await api("/api/mcp/jobs?limit=50");
+        agJobs = agJobsOf(d);
+        if (d && d.error && !agHealth) agErr = String(d.error);
+      } catch (e) {
+        agJobs = [];
+        if (!agHealth) agErr = agErrText(e);
+      }
+      try {
+        agStats = await api("/api/mcp/stats");
+        agStatsErr = "";
+      } catch (e) {
+        agStats = null;
+        agStatsErr = agErrText(e);
+      }
+      renderAgBridge(); renderAgJobs(); renderAgRollup();
+      if (agSel) {
+        try {
+          agPeek = await api("/api/mcp/jobs/" + encodeURIComponent(agSel) + "/peek?tail=200");
+        } catch (e) {
+          agPeek = { error: agFriendly(agErrText(e)) };
+        }
+      }
+      renderAgentPeek();
+      if (agHealth && !agDeepLoaded) {
+        agDeepLoaded = true;
+        loadAgentConfig(); loadAgentClients(); loadAgentPolicies();
+      }
+      if (!agHealth) agDeepLoaded = false;
+    } finally {
+      agRefreshing = false;
+    }
+  }
+
+  async function loadAgentsPage() {
+    try {
+      const s = await api("/api/settings");
+      agOn = s.mcp_enabled !== false;
+    } catch (e) {}
+    agDeepLoaded = false;
+    agSel = null; agPeek = null;
+    renderAgentPeek(); renderAgMaster();
+    await refreshAgents();
+    if (!agHealth) { loadAgentConfig(); loadAgentClients(); loadAgentPolicies(); }
+    refreshAgentLogs();
+  }
+
+  function agCfgOf(d) { return (d && (d.config || d)) || {}; }
+
+  async function loadAgentConfig() {
+    const badge = $("ag-cfg-badge");
+    badge.dataset.s = "idle"; badge.textContent = "loading";
+    try {
+      const d = await api("/api/mcp/config");
+      if (d && (d.ok === false || d.error) && !d.maxConcurrent) {
+        badge.dataset.s = "idle"; badge.textContent = "offline";
+        $("ag-cfg-status").textContent = agFriendly(String(d.error || "daemon-offline"));
+        return;
+      }
+      const c = agCfgOf(d);
+      agCfg = c;
+      const mx = Number(c.maxConcurrent != null ? c.maxConcurrent : 2);
+      $("ag-cfg-max").value = String(Math.max(1, Math.min(4, isNaN(mx) ? 2 : mx)));
+      const dv = String(c.defaultVariant != null ? c.defaultVariant : "high").toLowerCase();
+      $("ag-cfg-variant").value = ["high", "xhigh", "max", "low", "off"].indexOf(dv) >= 0 ? dv : "high";
+      $("ag-cfg-wait").value = c.defaultWait ? "true" : "false";
+      $("ag-cfg-enforce").value = c.enforceEdits ? "true" : "false";
+      badge.dataset.s = "ok"; badge.textContent = "ready";
+      $("ag-cfg-status").textContent = "";
+    } catch (e) {
+      const msg = agErrText(e);
+      badge.dataset.s = "idle";
+      badge.textContent = msg === "mcp-disabled" ? "disabled" : "offline";
+      $("ag-cfg-status").textContent = agFriendly(msg);
+    }
+  }
+
+  async function saveAgentConfig() {
+    const b = $("ag-cfg-save"); b.disabled = true;
+    $("ag-cfg-status").textContent = "Saving...";
+    try {
+      const d = await api("/api/mcp/config", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ defaultVariant: $("ag-cfg-variant").value,
+                               maxConcurrent: Number($("ag-cfg-max").value),
+                               defaultWait: $("ag-cfg-wait").value === "true",
+                               enforceEdits: $("ag-cfg-enforce").value === "true" }) });
+      agCfg = agCfgOf(d);
+      $("ag-cfg-badge").dataset.s = "ok"; $("ag-cfg-badge").textContent = "saved";
+      $("ag-cfg-status").textContent = "Saved " + new Date().toLocaleTimeString() + ".";
+    } catch (e) {
+      $("ag-cfg-status").textContent = "Save failed: " + agFriendly(agErrText(e));
+    }
+    b.disabled = false;
+  }
+
+  function agClientEntry(d, key, label) {
+    let src = (d && (d.clients || d.status)) || d;
+    let rec = null;
+    if (Array.isArray(src)) {
+      const words = (key + " " + label).toLowerCase().split(/\s+/);
+      rec = src.find((c) => words.some((w) => w && JSON.stringify(c || {}).toLowerCase().indexOf(w) >= 0));
+      if (rec && typeof rec === "object" && !rec.detected && !rec.registered && rec.state) rec = rec.state;
+    } else if (src && typeof src === "object") {
+      const names = Object.keys(src);
+      const norm = (s) => String(s).toLowerCase().replace(/[_\-\s]/g, "");
+      const want = norm(label);
+      const k = names.find((n) => {
+        const ln = norm(n);
+        return ln === key || ln.indexOf(key) >= 0 || ln.indexOf(want) >= 0;
+      });
+      if (k != null) rec = src[k];
+    }
+    let detected = false, registered = false;
+    if (typeof rec === "boolean") { detected = rec; registered = rec; }
+    else if (rec && typeof rec === "object") {
+      detected = !!(rec.detected != null ? rec.detected : (rec.installed != null ? rec.installed : rec.found));
+      registered = !!(rec.registered != null ? rec.registered
+        : (rec.configured != null ? rec.configured : rec.mcp_registered));
+    }
+    return { key: key, label: label, detected: detected, registered: registered };
+  }
+
+  function renderAgentClients() {
+    const box = $("ag-clients");
+    if (!box) return;
+    const d = agClientsData;
+    if (d == null) { box.innerHTML = '<p class="estnote">Loading clients...</p>'; return; }
+    if (!agOn) { box.innerHTML = '<p class="estnote">' + escH(agFriendly("mcp-disabled")) + "</p>"; return; }
+    if (d.error) { box.innerHTML = '<p class="estnote">' + escH(agFriendly(String(d.error))) + "</p>"; return; }
+    box.innerHTML = "";
+    for (const [key, label] of AG_CLIENTS) {
+      const c = agClientEntry(d, key, label);
+      const row = document.createElement("div"); row.className = "trow";
+      const nm = document.createElement("span"); nm.className = "tname";
+      const title = document.createElement("b"); title.textContent = label;
+      const sub = document.createElement("span"); sub.className = "muted"; sub.style.fontSize = "11.5px";
+      sub.textContent = (c.detected ? "detected" : "not detected") + " - " +
+        (c.registered ? "registered" : "not registered");
+      nm.appendChild(title); nm.appendChild(document.createElement("br")); nm.appendChild(sub);
+      const det = document.createElement("span"); det.className = "badge";
+      det.dataset.s = c.detected ? "ok" : "idle"; det.textContent = c.detected ? "detected" : "missing";
+      const reg = document.createElement("span"); reg.className = "badge";
+      reg.dataset.s = c.registered ? "ok" : "warn"; reg.textContent = c.registered ? "registered" : "not registered";
+      const btn = document.createElement("button"); btn.className = "btn"; btn.type = "button";
+      btn.textContent = "Install"; btn.disabled = agBusy;
+      btn.onclick = () => installAgentClient(key, label);
+      row.appendChild(nm); row.appendChild(det); row.appendChild(reg); row.appendChild(btn);
+      box.appendChild(row);
+    }
+  }
+
+  async function loadAgentClients() {
+    try { agClientsData = await api("/api/mcp/clients"); }
+    catch (e) { agClientsData = { error: agErrText(e), clients: [] }; }
+    renderAgentClients();
+  }
+
+  function agShowInstall(text) {
+    const pre = $("ag-install-out");
+    pre.hidden = false;
+    pre.textContent = text;
+  }
+
+  async function installAgentClient(key, label) {
+    if (!confirm("Register the Strata MCP server with " + label +
+                 "? This writes that app's MCP config (a backup is kept).")) return;
+    agBusy = true;
+    renderAgentClients(); renderAgentPeek();
+    $("ag-clients-status").textContent = "Installing for " + label + "...";
+    try {
+      const r = await fetch("/api/mcp/clients/install", { method: "POST", cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client: key, platform: key, caller: "panel" }) });
+      const text = await r.text();
+      agShowInstall("$ install " + key + "\n" + (text || "(no output)"));
+      $("ag-clients-status").textContent = r.ok ? (label + " done.") : (label + " failed (HTTP " + r.status + ").");
+    } catch (e) {
+      agShowInstall("$ install " + key + "\n" + agFriendly(agErrText(e)));
+      $("ag-clients-status").textContent = label + " failed: " + agErrText(e);
+    }
+    agBusy = false;
+    loadAgentClients();
+    renderAgentPeek();
+  }
+
+  async function registerAllClients() {
+    if (!confirm("Register the Strata MCP server with all three clients? Each app's MCP config is written (backups kept).")) return;
+    agBusy = true;
+    renderAgentClients();
+    const lines = [];
+    for (const [key, label] of AG_CLIENTS) {
+      $("ag-clients-status").textContent = "Installing for " + label + "...";
+      try {
+        const r = await fetch("/api/mcp/clients/install", { method: "POST", cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ client: key, platform: key, caller: "panel" }) });
+        const text = await r.text();
+        lines.push("== " + label + " (HTTP " + r.status + ") ==\n" + (text || "(no output)"));
+      } catch (e) {
+        lines.push("== " + label + " ==\n" + agFriendly(agErrText(e)));
+      }
+    }
+    agShowInstall(lines.join("\n\n"));
+    $("ag-clients-status").textContent = "Register all finished.";
+    agBusy = false;
+    loadAgentClients();
+    renderAgentPeek();
+  }
+
+  async function loadAgentPolicies() {
+    const box = $("ag-policies");
+    try {
+      const d = await api("/api/mcp/policies");
+      const list = (d && d.policies) || [];
+      if (!list.length) { box.innerHTML = '<p class="estnote">No policy files found.</p>'; return; }
+      box.innerHTML = "";
+      for (const p of list) {
+        const isHook = String(p.id || "").indexOf("hook") >= 0;
+        const row = document.createElement("div"); row.className = "trow";
+        const nm = document.createElement("span"); nm.className = "tname";
+        const title = document.createElement("b"); title.textContent = p.label || p.id;
+        const sub = document.createElement("span"); sub.className = "muted"; sub.style.fontSize = "11.5px";
+        sub.textContent = p.path || "";
+        nm.appendChild(title); nm.appendChild(document.createElement("br")); nm.appendChild(sub);
+        const fileB = document.createElement("span"); fileB.className = "badge";
+        fileB.dataset.s = p.exists ? "ok" : "idle"; fileB.textContent = p.exists ? "present" : "missing";
+        const manB = document.createElement("span"); manB.className = "badge";
+        manB.dataset.s = p.managed ? "ok" : (p.exists ? "warn" : "idle");
+        manB.textContent = p.managed ? (isHook ? "hook found" : "managed") : (isHook ? "no hook" : "no block");
+        row.appendChild(nm); row.appendChild(fileB); row.appendChild(manB);
+        box.appendChild(row);
+      }
+    } catch (e) {
+      box.innerHTML = '<p class="estnote">' + escH(agFriendly(agErrText(e))) + "</p>";
+    }
+  }
+
+  async function refreshAgentLogs() {
+    if (currentTab !== "agents" || document.hidden) return;
+    const pre = $("ag-logs");
+    try {
+      const d = await api("/api/mcp/logs?tail=60");
+      if (d && d.error) { pre.textContent = agFriendly(String(d.error)); return; }
+      const text = (d && d.logs) || "";
+      pre.textContent = text.trim() ? text : "(no agent logs yet - G:\\qwen\\logs\\agentd.out.log)";
+    } catch (e) {
+      pre.textContent = agFriendly(agErrText(e));
+    }
+  }
+
+  async function cancelAgentJob(id) {
+    if (!id) return;
+    try {
+      await api("/api/mcp/jobs/" + encodeURIComponent(id) + "/cancel", { method: "POST" });
+      $("ag-jobs-status").textContent = "Cancel requested.";
+      await refreshAgents();
+    } catch (e) {
+      $("ag-jobs-status").textContent = "Cancel failed: " + agFriendly(agErrText(e));
+    }
+  }
+
+  $("ag-master").onclick = async () => {
+    const want = !agOn;
+    const b = $("ag-master"); b.disabled = true;
+    try {
+      const s = await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mcp_enabled: want }) });
+      agOn = s.mcp_enabled !== false;
+      agDeepLoaded = false;
+      renderAgMaster();
+      if (agOn) {
+        $("ag-bridge-status").textContent = "MCP enabled.";
+        await refreshAgents();
+      } else {
+        agHealth = null; agErr = ""; agJobs = []; agPeek = null;
+        agStats = null; agStatsErr = "";
+        renderAgBridge(); renderAgJobs(); renderAgRollup();
+        renderAgentPeek(); renderAgentClients();
+        $("ag-bridge-status").textContent = "MCP disabled. Nothing was stopped.";
+      }
+    } catch (e) {
+      $("ag-bridge-status").textContent = "Could not save the switch: " + agErrText(e);
+    }
+    b.disabled = false;
+  };
+  $("ag-start").onclick = async () => {
+    const b = $("ag-start"); b.disabled = true;
+    $("ag-bridge-status").textContent = "Starting the daemon...";
+    try {
+      await api("/api/mcp/start", { method: "POST" });
+      $("ag-bridge-status").textContent = "Daemon started.";
+      agDeepLoaded = false;
+      await refreshAgents();
+    } catch (e) {
+      $("ag-bridge-status").textContent = "Start failed: " + agFriendly(agErrText(e));
+    }
+    b.disabled = false;
+  };
+  $("ag-stop").onclick = async () => {
+    if (!confirm("Stop the agent daemon? Its jobs and its OpenCode server stop; the Strata model stays up.")) return;
+    const b = $("ag-stop"); b.disabled = true;
+    $("ag-bridge-status").textContent = "Stopping the daemon...";
+    try {
+      await api("/api/mcp/stop", { method: "POST" });
+      agHealth = null; agErr = ""; agDeepLoaded = false;
+      $("ag-bridge-status").textContent = "Daemon stopped.";
+    } catch (e) {
+      $("ag-bridge-status").textContent = "Stop failed: " + agFriendly(agErrText(e));
+    }
+    b.disabled = false;
+    renderAgBridge(); renderAgJobs();
+  };
+  $("ag-refresh").onclick = async () => {
+    $("ag-bridge-status").textContent = "Refreshing...";
+    agDeepLoaded = false;
+    await refreshAgents();
+    loadAgentConfig(); loadAgentClients(); loadAgentPolicies(); refreshAgentLogs();
+    $("ag-bridge-status").textContent = "";
+  };
+  $("ag-cfg-save").onclick = saveAgentConfig;
+  $("ag-clients-all").onclick = registerAllClients;
+  $("ag-cancel-sel").onclick = () => cancelAgentJob(agSel);
+  $("ag-peek-cancel").onclick = () => cancelAgentJob(agSel);
+  $("ag-cancel-all").onclick = async () => {
+    if (!confirm("Cancel every queued and running agent job?")) return;
+    try {
+      await api("/api/mcp/cancel-all", { method: "POST" });
+      $("ag-jobs-status").textContent = "Cancel-all requested.";
+      await refreshAgents();
+    } catch (e) {
+      $("ag-jobs-status").textContent = "Cancel all failed: " + agFriendly(agErrText(e));
+    }
+  };
+
   async function loadPanel() {
     await loadModels();
     try {
@@ -3260,6 +4248,12 @@ class Handler(BaseHTTPRequestHandler):
             down = isinstance(e, urllib.error.URLError)
             self._json({"error": "engine-not-running" if down else "engine-error",
                         "detail": str(e)}, 503 if down else 502)
+
+    def _mcp_disabled(self):
+        if not mcp_enabled():
+            self._json({"error": "mcp-disabled"}, 503)
+            return True
+        return False
 
     def do_OPTIONS(self):
         origin = self.headers.get("Origin")
@@ -3343,6 +4337,80 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(version_info())
         if path == "/api/autostart":
             return self._json(autostart_state())
+        if path == "/api/mcp/health":
+            if self._mcp_disabled():
+                return
+            h = agentd_health(3)
+            if h is None and agentd_installed():
+                h, err = agentd_launch(12)
+                if h is None:
+                    return self._json({"error": err or "daemon-offline"}, 503)
+            if h is None:
+                return self._json({"error": "agentd-not-installed"}, 503)
+            return self._json(h)
+        if path.startswith("/api/mcp/"):
+            if self._mcp_disabled():
+                return
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if path == "/api/mcp/jobs":
+                try:
+                    limit = max(1, min(200, int((q.get("limit") or ["50"])[0])))
+                except (TypeError, ValueError):
+                    limit = 50
+                try:
+                    code, data, ctype = mcp_http("GET", "/jobs?limit=%d" % limit, timeout=10)
+                    return self._send(data, ctype, code)
+                except McpUnavailable as e:
+                    return self._json({"jobs": [], "ok": False, "error": e.code})
+            if path.startswith("/api/mcp/jobs/"):
+                bits = path[len("/api/mcp/jobs/"):].split("/")
+                if len(bits) == 1 and bits[0]:
+                    jid = urllib.parse.quote(urllib.parse.unquote(bits[0]), safe="")
+                    try:
+                        code, data, ctype = mcp_http("GET", "/jobs/" + jid, timeout=10)
+                        return self._send(data, ctype, code)
+                    except McpUnavailable as e:
+                        return self._json({"ok": False, "error": e.code})
+                if len(bits) == 2 and bits[0] and bits[1] == "peek":
+                    jid = urllib.parse.quote(urllib.parse.unquote(bits[0]), safe="")
+                    try:
+                        tail_n = max(1, min(2000, int((q.get("tail") or ["200"])[0])))
+                    except (TypeError, ValueError):
+                        tail_n = 200
+                    try:
+                        code, data, ctype = mcp_http(
+                            "GET", "/jobs/%s/peek?tail=%d" % (jid, tail_n), timeout=10)
+                        return self._send(data, ctype, code)
+                    except McpUnavailable as e:
+                        return self._json({"ok": False, "error": e.code})
+            if path == "/api/mcp/stats":
+                try:
+                    code, data, ctype = mcp_http("GET", "/stats", timeout=10)
+                    return self._send(data, ctype, code)
+                except McpUnavailable as e:
+                    return self._json({"ok": False, "error": e.code,
+                                       "totals": {}, "by_platform": {}, "since": None}, 503)
+            if path == "/api/mcp/config":
+                try:
+                    code, data, ctype = mcp_http("GET", "/config", timeout=10)
+                    return self._send(data, ctype, code)
+                except McpUnavailable as e:
+                    return self._json({"ok": False, "error": e.code, "config": None})
+            if path == "/api/mcp/clients":
+                try:
+                    code, data, ctype = mcp_http("GET", "/clients/status", timeout=15)
+                    return self._send(data, ctype, code)
+                except McpUnavailable as e:
+                    return self._json({"clients": [], "ok": False, "error": e.code})
+            if path == "/api/mcp/logs":
+                try:
+                    tail_n = max(1, min(1000, int((q.get("tail") or ["200"])[0])))
+                except (TypeError, ValueError):
+                    tail_n = 200
+                return self._json(mcp_logs_payload(tail_n))
+            if path == "/api/mcp/policies":
+                return self._json(mcp_policies_payload())
+            return self._json({"error": "not found"}, 404)
         self._json({"error": "not found"}, 404)
 
     def do_POST(self):
@@ -3617,6 +4685,61 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"stopped": True})
             except Exception as e:  # noqa: BLE001
                 return self._json({"error": str(e)}, 500)
+        if path.startswith("/api/mcp/"):
+            if self._mcp_disabled():
+                return
+            if path == "/api/mcp/start":
+                if not agentd_installed():
+                    return self._json({"error": "agentd-not-installed"}, 503)
+                h, err = agentd_launch(12)
+                if h is None:
+                    return self._json({"error": err or "daemon-start-failed"}, 503)
+                return self._json({"ok": True, "health": h})
+            if path == "/api/mcp/stop":
+                try:
+                    code, data, ctype = mcp_http("POST", "/shutdown", b"{}", timeout=15)
+                    return self._send(data, ctype, code)
+                except McpUnavailable as e:
+                    return self._json({"ok": False, "error": e.code}, 503)
+            if path == "/api/mcp/cancel-all":
+                try:
+                    code, data, ctype = mcp_http("POST", "/jobs/cancel_all", b"{}", timeout=15)
+                    return self._send(data, ctype, code)
+                except McpUnavailable as e:
+                    return self._json({"ok": False, "error": e.code}, 503)
+            if path.startswith("/api/mcp/jobs/"):
+                bits = path[len("/api/mcp/jobs/"):].split("/")
+                if len(bits) == 2 and bits[0] and bits[1] == "cancel":
+                    jid = urllib.parse.quote(urllib.parse.unquote(bits[0]), safe="")
+                    try:
+                        code, data, ctype = mcp_http(
+                            "POST", "/jobs/%s/cancel" % jid, b"{}", timeout=15)
+                        return self._send(data, ctype, code)
+                    except McpUnavailable as e:
+                        return self._json({"ok": False, "error": e.code}, 503)
+            if path == "/api/mcp/config":
+                try:
+                    payload = json.dumps(body).encode()
+                    code, data, ctype = mcp_http("POST", "/config", payload, timeout=15)
+                    return self._send(data, ctype, code)
+                except McpUnavailable as e:
+                    return self._json({"ok": False, "error": e.code}, 503)
+            if path == "/api/mcp/clients/install":
+                client = str(body.get("client") or "").strip()
+                if not client:
+                    return self._json({"error": "client required"}, 400)
+                fwd = dict(body)
+                fwd["client"] = client
+                if not fwd.get("platform"):
+                    fwd["platform"] = client
+                fwd.setdefault("caller", "panel")
+                try:
+                    payload = json.dumps(fwd).encode()
+                    code, data, ctype = mcp_http("POST", "/clients/install", payload, timeout=30)
+                    return self._send(data, ctype, code)
+                except McpUnavailable as e:
+                    return self._json({"ok": False, "error": e.code}, 503)
+            return self._json({"error": "not found"}, 404)
         self._json({"error": "not found"}, 404)
 
 
