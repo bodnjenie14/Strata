@@ -9,6 +9,7 @@ Pure stdlib; no packages needed.
 import ctypes
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 STRATA = r"C:\Users\bodwo\AppData\Local\Strata\terminal\current\bin\strata.cmd"
 DATA = r"G:\qwen\strata"
 LOG = r"G:\qwen\logs\panel-launch.log"
+COLAB_LOG = r"G:\qwen\logs\colab-glm53.log"
 PIDFILE = r"G:\qwen\panel\helper.pid"
 ENGINE = "http://127.0.0.1:8080"
 HOST, PORT = "127.0.0.1", 8099
@@ -42,7 +44,11 @@ LOGS_DIR = r"G:\qwen\logs"
 FOLDERS = {"models": MODELS_DIR, "data": DATA, "panel": PANEL_DIR, "logs": LOGS_DIR}
 DEFAULTS = {"kv": "int8", "mtp": "off", "vision": "off", "parallel": 1,
             "effort": "high", "idle": "off", "default_model": "Q8_0",
-            "default_context": 262144, "theme": "dark"}
+            "default_context": 262144, "theme": "dark",
+            "colab_quant": "2.51", "colab_ctx": 131072,
+            "colab_session": "glm53", "colab_port": 18100,
+            "colab_repo": "~/colab-scripts/colab-g4-glm53",
+            "colab_base": "http://127.0.0.1:18100/v1"}
 
 ADV = {
     "kv": (("int8", "q4_0"), "int8"),
@@ -245,6 +251,22 @@ CATALOG += [
 install_lock = threading.Lock()
 install_state = {"installing": False, "name": None, "rc": None}
 
+colab_lock = threading.Lock()
+colab_state = {"starting": False, "name": None, "rc": None,
+               "installing": False, "tunnel": False, "tunnel_rc": None}
+colab_setup = {"busy": False, "step": None, "rc": None, "tail": ""}
+
+COLAB_INSTALL_CMD = (
+    'export PATH="$HOME/.local/bin:$PATH"; '
+    'if command -v colab >/dev/null 2>&1; then colab version; '
+    'else curl -LsSf https://astral.sh/uv/install.sh | sh && '
+    '"$HOME/.local/bin/uv" tool install google-colab-cli && '
+    'command -v colab; fi')
+COLAB_KEY_CMD = (
+    'mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh" && '
+    'test -f "$HOME/.ssh/id_ed25519_colab" || '
+    'ssh-keygen -t ed25519 -N "" -f "$HOME/.ssh/id_ed25519_colab" -C colab')
+
 lock = threading.Lock()
 state = {"starting": False, "rc": None, "key": None, "ctx": None}
 last_serving = {"seen": False, "key": None, "api": None, "context": 0}
@@ -297,6 +319,21 @@ def _clean_setting(key, value, model_key):
         return v if m and v in m["ctx"] else None
     if key == "theme":
         return value if value in ("dark", "light") else None
+    if key == "colab_quant":
+        v = str(value if value is not None else "")
+        return v if v in ("2.51", "3.05", "4.05") else None
+    if key == "colab_ctx":
+        v = _whole(value, 131072, 262144)
+        return v if v in (131072, 262144) else None
+    if key == "colab_port":
+        return _whole(value, 1024, 65535)
+    if key in ("colab_session", "colab_repo", "colab_base"):
+        v = str(value if value is not None else "").strip()
+        if not v:
+            return None
+        if key == "colab_base" and not v.startswith("http://"):
+            return None
+        return v
     return None
 
 
@@ -698,6 +735,429 @@ def run_bench(prompt, max_tokens):
             "seconds": round(secs, 3), "tok_per_s": tps}, 200
 
 
+def _wsl_path(path):
+    path = str(path or "")
+    if path.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(path[2:])
+    return shlex.quote(path)
+
+
+def wsl_run(cmd, timeout=20):
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        return subprocess.run(["wsl.exe", "-e", "bash", "-lc", cmd],
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout,
+                              creationflags=flags, stdin=subprocess.DEVNULL)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def colab_log(text):
+    try:
+        os.makedirs(os.path.dirname(COLAB_LOG), exist_ok=True)
+        with open(COLAB_LOG, "ab") as f:
+            f.write(str(text).encode("utf-8", "replace"))
+            f.flush()
+    except OSError:
+        pass
+
+
+def colab_tail(n=1200):
+    try:
+        with open(COLAB_LOG, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - max(2400, n * 2)))
+            text = f.read().decode("utf-8", "replace")
+        return text[-n:]
+    except OSError:
+        return ""
+
+
+def colab_clone_cmd():
+    repo = load_settings()["colab_repo"]
+    return ("mkdir -p ~/colab-scripts && "
+            "if [ ! -d ~/colab-scripts/tools-src/.git ]; then "
+            "git clone --depth 1 --filter=blob:none --sparse "
+            "https://github.com/alesha-pro/tools.git ~/colab-scripts/tools-src; "
+            "fi && cd ~/colab-scripts/tools-src && "
+            "git sparse-checkout set colab-g4-glm53 && "
+            "ln -sfn ~/colab-scripts/tools-src/colab-g4-glm53 " + _wsl_path(repo))
+
+
+def colab_commands():
+    s = load_settings()
+    repo = _wsl_path(s["colab_repo"])
+    session = shlex.quote(str(s["colab_session"]))
+    port = int(s["colab_port"])
+    return {
+        "install-cli": COLAB_INSTALL_CMD,
+        "key": COLAB_KEY_CMD,
+        "scripts": colab_clone_cmd(),
+        "start": "cd %s && ./start.sh %s --ctx %d --bg"
+                 % (repo, shlex.quote(str(s["colab_quant"])), int(s["colab_ctx"])),
+        "tunnel": "cd %s && ./tunnel.sh %s %d --bg" % (repo, session, port),
+        "stop": "cd %s && ./stop.sh --session %s --port %d" % (repo, session, port),
+    }
+
+
+def colab_setup_info():
+    with colab_lock:
+        busy = bool(colab_setup["busy"] or colab_state["installing"])
+        step = colab_setup["step"]
+        if step is None and colab_state["installing"]:
+            step = "scripts"
+        rc = colab_setup["rc"]
+    return {"busy": busy, "step": step, "rc": rc, "tail": colab_tail()}
+
+
+def colab_run_step(step, cmd, timeout):
+    with colab_lock:
+        colab_setup.update(busy=True, step=step)
+    colab_log("\n=== setup %s at %s ===\n$ wsl %s\n"
+              % (step, time.strftime("%Y-%m-%d %H:%M:%S"), cmd))
+    rc = -1
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        with open(COLAB_LOG, "ab") as out:
+            p = subprocess.Popen(["wsl.exe", "-e", "bash", "-lc", cmd],
+                                 stdout=out, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, creationflags=flags)
+            try:
+                rc = p.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                try:
+                    p.wait(timeout=10)
+                except Exception:  # noqa: BLE001
+                    pass
+                colab_log("%s timed out after %d s\n" % (step, timeout))
+    except Exception as e:  # noqa: BLE001
+        colab_log("%s failed: %r\n" % (step, e))
+    colab_log("%s exited with code %d\n" % (step, rc))
+    return rc
+
+
+def colab_setup_finish(rc):
+    t = colab_tail()
+    with colab_lock:
+        colab_setup.update(busy=False, rc=rc, tail=t)
+
+
+def run_colab_install_cli():
+    rc = colab_run_step("colab-cli", COLAB_INSTALL_CMD, 600)
+    colab_log("colab CLI install finished with code %d\n" % rc)
+    colab_setup_finish(rc)
+
+
+def run_colab_setup():
+    rc = -1
+    try:
+        env = colab_env()
+        rc = colab_run_step("key", COLAB_KEY_CMD, 120)
+        if rc == 0 and not env["repo"]:
+            rc = colab_run_step("scripts", colab_clone_cmd(), 600)
+        if rc == 0 and not env["colab_ok"]:
+            rc = colab_run_step("colab-cli", COLAB_INSTALL_CMD, 600)
+    finally:
+        colab_log("setup finished with code %d\n" % rc)
+        colab_setup_finish(rc)
+
+
+def colab_cli_present():
+    p = wsl_run(
+        'C=$(command -v colab 2>/dev/null || true); '
+        'if [ -z "$C" ] && [ -x "$HOME/.local/bin/colab" ]; then '
+        'C="$HOME/.local/bin/colab"; fi; [ -n "$C" ]', timeout=2)
+    return bool(p is not None and p.returncode == 0)
+
+
+def colab_install_cli(dry_run):
+    if dry_run:
+        return {"commands": [COLAB_INSTALL_CMD]}, 200
+    if colab_cli_present():
+        return {"ok": True, "already": True}, 200
+    with colab_lock:
+        if colab_setup["busy"] or colab_state["installing"]:
+            return {"error": "a setup or install is already running"}, 409
+        colab_setup.update(busy=True, step="colab-cli", rc=None, tail="")
+    threading.Thread(target=run_colab_install_cli, daemon=True).start()
+    return {"accepted": True, "state": "colab-installing", "step": "colab-cli",
+            "log": COLAB_LOG}, 202
+
+
+def colab_key(dry_run):
+    if dry_run:
+        return {"commands": [COLAB_KEY_CMD]}, 200
+    colab_log("\n=== key %s ===\n$ wsl %s\n"
+              % (time.strftime("%Y-%m-%d %H:%M:%S"), COLAB_KEY_CMD))
+    p = wsl_run(COLAB_KEY_CMD, timeout=120)
+    if p is None:
+        colab_log("key failed: no WSL response or timeout\n")
+        return {"ok": False, "rc": -1, "tail": colab_tail()}, 200
+    colab_log((p.stdout or "") + (p.stderr or ""))
+    colab_log("key exited with code %d\n" % p.returncode)
+    return {"ok": p.returncode == 0, "rc": p.returncode, "tail": colab_tail()}, 200
+
+
+def colab_setup_start(dry_run):
+    if dry_run:
+        return {"commands": [COLAB_KEY_CMD, colab_clone_cmd(),
+                             COLAB_INSTALL_CMD]}, 200
+    with colab_lock:
+        if colab_setup["busy"] or colab_state["installing"]:
+            return {"error": "a setup or install is already running"}, 409
+        colab_setup.update(busy=True, step="key", rc=None, tail="")
+    threading.Thread(target=run_colab_setup, daemon=True).start()
+    return {"accepted": True, "state": "colab-setup", "step": "key",
+            "log": COLAB_LOG}, 202
+
+
+def colab_env():
+    out = {"wsl": False, "home": "", "colab": None, "colab_ok": False,
+           "key": False, "repo": False, "git": False, "ssh": False}
+    try:
+        settings = load_settings()
+        repo = settings.get("colab_repo") or DEFAULTS["colab_repo"]
+        script = (
+            'echo "HOME=$HOME"; '
+            'C=$(command -v colab 2>/dev/null || true); '
+            'if [ -z "$C" ] && [ -x "$HOME/.local/bin/colab" ]; then '
+            'C="$HOME/.local/bin/colab"; fi; '
+            'echo "COLAB=$C"; '
+            'if [ -f "$HOME/.ssh/id_ed25519_colab" ]; then echo "KEY=1"; '
+            'else echo "KEY=0"; fi; '
+            'if command -v git >/dev/null 2>&1; then echo "GIT=1"; '
+            'else echo "GIT=0"; fi; '
+            'if command -v ssh >/dev/null 2>&1; then echo "SSH=1"; '
+            'else echo "SSH=0"; fi; '
+            'if [ -d ' + _wsl_path(repo) + ' ]; then echo "REPO=1"; '
+            'else echo "REPO=0"; fi')
+        p = wsl_run(script, timeout=20)
+        if p is None or p.returncode != 0:
+            return out
+        vals = {}
+        for line in (p.stdout or "").splitlines():
+            k, sep, v = line.partition("=")
+            if sep:
+                vals[k.strip()] = v.strip()
+        colab = vals.get("COLAB") or ""
+        out.update({"wsl": True, "home": vals.get("HOME") or "",
+                    "colab": colab or None, "colab_ok": bool(colab),
+                    "key": vals.get("KEY") == "1", "repo": vals.get("REPO") == "1",
+                    "git": vals.get("GIT") == "1", "ssh": vals.get("SSH") == "1"})
+    except Exception:  # noqa: BLE001
+        return {"wsl": False, "home": "", "colab": None, "colab_ok": False,
+                "key": False, "repo": False, "git": False, "ssh": False}
+    return out
+
+
+def colab_status():
+    try:
+        settings = load_settings()
+        base = settings["colab_base"]
+        env = colab_env()
+        connected = False
+        model_id = None
+        context = 0
+        try:
+            with urllib.request.urlopen(base.rstrip("/") + "/models", timeout=3) as r:
+                data = json.load(r)
+            m = (data.get("data") or [{}])[0] or {}
+            model_id = m.get("id")
+            if model_id:
+                connected = True
+                context = m.get("context_length") or settings["colab_ctx"]
+        except Exception:  # noqa: BLE001
+            connected = False
+            model_id = None
+        with colab_lock:
+            starting = colab_state["starting"]
+            name = colab_state["name"]
+            rc = colab_state["rc"]
+            installing = colab_state["installing"]
+            tunnel = colab_state["tunnel"]
+            tunnel_rc = colab_state["tunnel_rc"]
+        setup = colab_setup_info()
+        return {"connected": connected, "model_id": model_id, "context": context,
+                "endpoint": base, "repo_ok": env["repo"], "colab_ok": env["colab_ok"],
+                "installing": installing, "starting": starting, "name": name,
+                "rc": rc, "tunnel": tunnel, "tunnel_rc": tunnel_rc,
+                "busy": setup["busy"], "step": setup["step"], "setup": setup,
+                "tail": colab_tail()}
+    except Exception:  # noqa: BLE001
+        return {"connected": False, "model_id": None, "context": 0,
+                "endpoint": DEFAULTS["colab_base"], "repo_ok": False,
+                "colab_ok": False, "installing": False, "starting": False,
+                "name": None, "rc": None, "tunnel": False, "tunnel_rc": None,
+                "busy": False, "step": None,
+                "setup": {"busy": False, "step": None, "rc": None, "tail": ""},
+                "tail": ""}
+
+
+def run_colab_start(repo, quant, ctx):
+    rc = -1
+    cmd = "cd %s && ./start.sh %s --ctx %d --bg" % (_wsl_path(repo), quant, ctx)
+    colab_log("\n=== start %s --ctx %s at %s ===\n$ wsl %s\n"
+              % (quant, ctx, time.strftime("%Y-%m-%d %H:%M:%S"), cmd))
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        with open(COLAB_LOG, "ab") as out:
+            p = subprocess.Popen(["wsl.exe", "-e", "bash", "-lc", cmd],
+                                 stdout=out, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, creationflags=flags)
+            rc = p.wait()
+        colab_log("start exited with code %d\n" % rc)
+    except Exception as e:  # noqa: BLE001
+        colab_log("start failed: %r\n" % (e,))
+    with colab_lock:
+        colab_state.update(starting=False, rc=rc)
+
+
+def run_colab_tunnel(repo, session, port):
+    rc = -1
+    cmd = "cd %s && ./tunnel.sh %s %d --bg" % (_wsl_path(repo), shlex.quote(str(session)), port)
+    colab_log("\n=== tunnel %s %s at %s ===\n$ wsl %s\n"
+              % (session, port, time.strftime("%Y-%m-%d %H:%M:%S"), cmd))
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        with open(COLAB_LOG, "ab") as out:
+            p = subprocess.Popen(["wsl.exe", "-e", "bash", "-lc", cmd],
+                                 stdout=out, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, creationflags=flags)
+            rc = p.wait()
+        colab_log("tunnel exited with code %d\n" % rc)
+    except Exception as e:  # noqa: BLE001
+        colab_log("tunnel failed: %r\n" % (e,))
+    with colab_lock:
+        colab_state.update(tunnel=False, tunnel_rc=rc)
+
+
+def colab_clone(dry_run=False):
+    cmd = colab_clone_cmd()
+    if dry_run:
+        return {"commands": [cmd]}, 200
+    if colab_env()["repo"]:
+        return {"ok": True, "already": True, "tail": colab_tail()}, 200
+    with colab_lock:
+        if colab_setup["busy"] or colab_state["installing"]:
+            return {"error": "a setup or install is already running"}, 409
+        colab_state["installing"] = True
+        colab_setup.update(busy=True, step="scripts", rc=None, tail="")
+    colab_log("\n=== clone %s ===\n$ wsl %s\n"
+              % (time.strftime("%Y-%m-%d %H:%M:%S"), cmd))
+    ok = False
+    rc = -1
+    try:
+        p = wsl_run(cmd, timeout=600)
+        if p is None:
+            colab_log("clone failed: no WSL response or timeout\n")
+        else:
+            colab_log((p.stdout or "") + (p.stderr or ""))
+            colab_log("clone exited with code %d\n" % p.returncode)
+            rc = p.returncode
+            ok = p.returncode == 0
+    finally:
+        with colab_lock:
+            colab_state["installing"] = False
+        colab_setup_finish(rc)
+    return {"ok": ok, "rc": rc, "tail": colab_tail()}, 200
+
+
+def colab_start(quant, ctx):
+    settings = load_settings()
+    if quant is None or str(quant) == "":
+        quant = settings["colab_quant"]
+    quant = str(quant)
+    if quant not in ("2.51", "3.05", "4.05"):
+        return {"error": "invalid quant"}, 400
+    if ctx is None or str(ctx) == "":
+        ctx = settings["colab_ctx"]
+    try:
+        ctx = int(ctx)
+    except (TypeError, ValueError):
+        return {"error": "invalid ctx"}, 400
+    if ctx not in (131072, 262144):
+        return {"error": "invalid ctx"}, 400
+    env = colab_env()
+    missing = []
+    if not env["wsl"]:
+        missing.append("wsl")
+    if not env["colab_ok"]:
+        missing.append("colab-cli")
+    if not env["repo"]:
+        missing.append("scripts")
+    if missing:
+        return {"error": "prerequisites", "missing": missing}, 409
+    name = "glm53 %s %d" % (quant, ctx)
+    with colab_lock:
+        if colab_state["starting"]:
+            return {"error": "a start is already running"}, 409
+        colab_state.update(starting=True, name=name, rc=None)
+    threading.Thread(target=run_colab_start, args=(settings["colab_repo"], quant, ctx),
+                     daemon=True).start()
+    return {"accepted": True, "quant": quant, "ctx": ctx, "name": name,
+            "log": COLAB_LOG}, 202
+
+
+def colab_tunnel():
+    settings = load_settings()
+    env = colab_env()
+    missing = []
+    if not env["wsl"]:
+        missing.append("wsl")
+    if not env["colab_ok"]:
+        missing.append("colab")
+    if not env["repo"]:
+        missing.append("scripts")
+    if not env["key"]:
+        missing.append("key")
+    if missing:
+        return {"error": "prerequisites", "missing": missing}, 409
+    with colab_lock:
+        if colab_state["tunnel"]:
+            return {"error": "a tunnel is already running"}, 409
+        colab_state.update(tunnel=True, tunnel_rc=None)
+    threading.Thread(target=run_colab_tunnel,
+                     args=(settings["colab_repo"], settings["colab_session"],
+                           int(settings["colab_port"])), daemon=True).start()
+    return {"accepted": True, "session": settings["colab_session"],
+            "port": int(settings["colab_port"])}, 202
+
+
+def colab_stop():
+    settings = load_settings()
+    cmd = "cd %s && ./stop.sh --session %s --port %d" % (
+        _wsl_path(settings["colab_repo"]),
+        shlex.quote(str(settings["colab_session"])), int(settings["colab_port"]))
+    colab_log("\n=== stop %s at %s ===\n$ wsl %s\n"
+              % (settings["colab_session"], time.strftime("%Y-%m-%d %H:%M:%S"), cmd))
+    p = wsl_run(cmd, timeout=180)
+    if p is None:
+        colab_log("stop failed: no WSL response or timeout\n")
+        return {"ok": False, "rc": -1, "tail": colab_tail()}, 200
+    colab_log((p.stdout or "") + (p.stderr or ""))
+    colab_log("stop exited with code %d\n" % p.returncode)
+    return {"ok": p.returncode == 0, "rc": p.returncode, "tail": colab_tail()}, 200
+
+
+def colab_opencode():
+    settings = load_settings()
+    ctx = settings["colab_ctx"]
+    cfg = {"provider": {"glm-cloud": {
+        "npm": "@ai-sdk/openai-compatible",
+        "name": "GLM Cloud",
+        "options": {"baseURL": settings["colab_base"], "apiKey": "sk-local"},
+        "models": {"glm-5.3-flash-uncensored": {
+            "name": "GLM-5.3-Flash (Colab)",
+            "tool_call": True,
+            "reasoning": True,
+            "limit": {"context": ctx, "output": 16384}}}}}}
+    return {"json": json.dumps(cfg, indent=2), "baseURL": settings["colab_base"],
+            "model": "glm-5.3-flash-uncensored", "context": ctx}
+
+
 PANEL = r"""<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
@@ -832,6 +1292,8 @@ PANEL = r"""<!doctype html>
              box-shadow:0 8px 24px var(--glow)}
   button.btn.primary:hover{filter:brightness(1.08)}
   button.btn:disabled{opacity:.45;cursor:default;box-shadow:none;filter:none}
+  button.btn.warn{color:var(--warn);border-color:rgba(251,191,36,.45)}
+  button.btn.warn:hover{border-color:var(--warn)}
   .status{font-size:13px;color:var(--muted);flex:1 1 240px;min-width:200px}
   .status b{color:var(--ink)}
   details{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
@@ -931,6 +1393,10 @@ PANEL = r"""<!doctype html>
     <button class="tab rail-btn" role="tab" data-tab="models" aria-selected="true">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></svg>
       <span>Models</span>
+    </button>
+    <button class="tab rail-btn" role="tab" data-tab="colab" aria-selected="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19a4.5 4.5 0 0 0 .4-9A6.5 6.5 0 0 0 5.2 12.5 3.8 3.8 0 0 0 6 20h11.5Z"/></svg>
+      <span>GLM Cloud</span>
     </button>
     <button class="tab rail-btn" role="tab" data-tab="getmore" aria-selected="false">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13v8h18v-8"/><path d="M12 3v10"/><path d="m8 9 4 4 4-4"/></svg>
@@ -1066,6 +1532,79 @@ PANEL = r"""<!doctype html>
     </div>
   </section>
 
+  <section id="view-colab" hidden>
+    <div class="grid">
+      <div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Connection</span><span class="badge" id="colab-badge" data-s="idle">checking</span></div>
+          <div class="kv" id="colab-conn"></div>
+          <div class="actions">
+            <button class="btn primary" id="colab-start" type="button" disabled>Start</button>
+            <button class="btn" id="colab-tunnel" type="button" disabled>Reconnect tunnel</button>
+            <button class="btn warn" id="colab-stop" type="button">Stop (end billing)</button>
+            <span class="status" id="colab-status"></span>
+          </div>
+          <p class="estnote" id="colab-missing"></p>
+        </div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Session</span><span class="muted" id="colab-session-name" style="text-transform:none;font-weight:400"></span></div>
+          <div class="advgrid" style="margin-top:0">
+            <label class="fld">Quant
+              <select id="colab-quant">
+                <option value="2.51">2.51 - speed ~102 tok/s</option>
+                <option value="3.05">3.05 - balanced</option>
+                <option value="4.05">4.05 - quality</option>
+              </select>
+            </label>
+            <label class="fld">Context
+              <select id="colab-ctx"><option value="131072">131072</option><option value="262144">262144</option></select>
+            </label>
+          </div>
+          <p class="estnote" id="colab-estimate"></p>
+          <div class="actions">
+            <button class="btn primary" id="colab-save" type="button">Save options</button>
+            <span class="status" id="colab-save-status"></span>
+          </div>
+          <p class="estnote" style="color:var(--warn)">Billable: ~10.05 CU/hr while the G4 session runs. Stop ends billing.</p>
+        </div>
+        <div class="card">
+          <div class="cardhead"><span>Log</span><span class="muted" id="colab-state" style="text-transform:none;font-weight:400"></span></div>
+          <details><summary>Session log</summary><pre id="colab-log"></pre></details>
+        </div>
+      </div>
+      <div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Prerequisites</span></div>
+          <div class="kv" id="colab-prereq"></div>
+          <p class="estnote" id="colab-hint" hidden></p>
+          <div class="actions" style="margin-top:12px">
+            <button class="btn primary" id="colab-setup-btn" type="button" hidden>Set up all</button>
+            <button class="btn" id="colab-install-btn" type="button">Install colab CLI</button>
+            <button class="btn" id="colab-key-btn" type="button">Create SSH key</button>
+            <button class="btn" id="colab-clone" type="button">Get scripts</button>
+          </div>
+          <p class="estnote" id="colab-setup-status"></p>
+          <details>
+            <summary>Commands this page runs</summary>
+            <pre id="colab-cmds-pre"></pre>
+            <div class="actions" style="margin-top:8px">
+              <button class="btn" id="colab-cmds-copy" type="button">Copy</button>
+              <span class="status" id="colab-cmds-status"></span>
+            </div>
+          </details>
+        </div>
+        <div class="card">
+          <div class="cardhead"><span>OpenCode</span></div>
+          <pre id="colab-oc-json"></pre>
+          <div class="actions">
+            <button class="btn" id="colab-oc-copy" type="button">Copy</button>
+            <span class="status" id="colab-oc-status"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <section id="view-getmore" hidden>
     <div class="card" style="margin-bottom:16px">
       <div class="cardhead" style="margin-bottom:10px">
@@ -1110,6 +1649,11 @@ PANEL = r"""<!doctype html>
     <div class="card chatwrap">
       <div class="chathead">
         <span>Model</span><b id="chat-model">checking&hellip;</b>
+        <span>Source</span>
+        <select id="chat-target" title="Chat source" style="padding:5px 9px;font-size:12px">
+          <option value="local">Local</option>
+          <option value="cloud">GLM Cloud</option>
+        </select>
         <span class="spacer"></span>
         <span class="muted" id="chat-speed"></span>
       </div>
@@ -1261,25 +1805,33 @@ PANEL = r"""<!doctype html>
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
-  let models = [], sel = null, ctxSel = 262144, currentTab = "models", sparkData = [];
+  let models = [], sel = null, ctxSel = 262144, currentTab = "models", sparkData = [], colabTimer = null;
   const kb = (v) => (v >= 1048576 ? "1M" : Math.round(v / 1024) + "K");
 
   function setTab(name) {
     currentTab = name;
-    const titles = { models: "Models", chat: "Chat", monitor: "Monitor", settings: "Settings", getmore: "Get more" };
+    const titles = { models: "Models", colab: "GLM Cloud", chat: "Chat", monitor: "Monitor", settings: "Settings", getmore: "Get more" };
     document.title = "BoDsAiPaNeL - " + (titles[name] || name);
     for (const b of document.querySelectorAll(".tab")) b.setAttribute("aria-selected", String(b.dataset.tab === name));
     $("view-models").hidden = name !== "models";
+    $("view-colab").hidden = name !== "colab";
     $("view-chat").hidden = name !== "chat";
     $("view-monitor").hidden = name !== "monitor";
     $("view-settings").hidden = name !== "settings";
     $("view-getmore").hidden = name !== "getmore";
+    if (name === "colab") {
+      loadColabPage();
+      if (!colabTimer) colabTimer = setInterval(() => { if (currentTab === "colab") refreshColabStatus(); }, 3000);
+    } else if (colabTimer) {
+      clearInterval(colabTimer); colabTimer = null;
+    }
     if (name === "monitor") pollMonitor();
     if (name === "models") refresh();
     if (name === "settings") loadSettingsPage();
     if (name === "getmore") loadCatalog();
     if (name === "chat") {
       refresh(); scrollChat();
+      if (chatTarget() === "cloud") refreshChatCloud();
       try { $("chat-input").focus(); } catch (e) {}
     }
   }
@@ -1452,7 +2004,21 @@ PANEL = r"""<!doctype html>
   }
 
   const CHAT_KEY = "bodsaipanel.chat";
+  const CHAT_TARGET_KEY = "bodsaipanel.chattarget";
   let chat = [], chatAbort = null, chatStreaming = false;
+
+  function chatTarget() {
+    const el = $("chat-target");
+    return el && el.value === "cloud" ? "cloud" : "local";
+  }
+  async function refreshChatCloud() {
+    const el = $("chat-model"); if (!el) return;
+    try {
+      const st = await api("/api/colab/status");
+      if (st.connected) el.textContent = "GLM Cloud - " + (st.model_id || "GLM-5.3-Flash");
+      else el.textContent = "cloud offline";
+    } catch (e) { el.textContent = "cloud offline"; }
+  }
 
   function saveChat() { try { localStorage.setItem(CHAT_KEY, JSON.stringify(chat)); } catch (e) {} }
   function loadChat() {
@@ -1465,6 +2031,7 @@ PANEL = r"""<!doctype html>
   function scrollChat() { const log = $("chat-log"); log.scrollTop = log.scrollHeight; }
   function setChatModel(st) {
     const el = $("chat-model"); if (!el) return;
+    if (chatTarget() === "cloud") return;
     if (st && st.serving) {
       const m = models.find((x) => x.api === st.model_id);
       el.textContent = m ? m.name : (st.model_id || "model");
@@ -1526,15 +2093,19 @@ PANEL = r"""<!doctype html>
     $("chat-status").textContent = ""; $("chat-speed").textContent = "";
     const ac = new AbortController(); chatAbort = ac;
     const t0 = performance.now();
-    let tok = 0, usage = null, aborted = false, engineDown = false, errOther = "";
-    const payload = { messages: chat.slice(0, ai).map((m) => ({ role: m.role, content: m.content })), max_tokens: 2048 };
+    const target = chatTarget();
+    if (target === "cloud") refreshChatCloud();
+    let tok = 0, usage = null, aborted = false, engineDown = false, cloudDown = false, errOther = "";
+    const payload = { messages: chat.slice(0, ai).map((m) => ({ role: m.role, content: m.content })), max_tokens: 2048, target: target };
     try {
       const r = await fetch("/api/chat", { method: "POST", signal: ac.signal,
         headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
       if (!r.ok) {
-        if (r.status === 503) engineDown = true;
+        if (target === "cloud" && r.status === 503) cloudDown = true;
+        else if (r.status === 503) engineDown = true;
         let em = ""; try { const d = await r.json(); em = (d && d.error) || ""; } catch (e) {}
         if (em.indexOf("engine-not-running") >= 0) engineDown = true;
+        if (em.indexOf("cloud-not-connected") >= 0) cloudDown = true;
         throw new Error("engine HTTP " + r.status);
       }
       const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
@@ -1566,13 +2137,18 @@ PANEL = r"""<!doctype html>
       }
     } catch (e) {
       if (ac.signal.aborted) aborted = true;
-      else if (engineDown) { /* flagged */ }
-      else { const s = String(e.message || ""); if (s.indexOf("503") >= 0) engineDown = true; else errOther = s || "request failed"; }
+      else if (engineDown || cloudDown) { /* flagged */ }
+      else {
+        const s = String(e.message || "");
+        if (s.indexOf("503") >= 0) { if (target === "cloud") cloudDown = true; else engineDown = true; }
+        else errOther = s || "request failed";
+      }
     } finally {
       const cur = chat[ai];
       const had = cur && (cur.content || cur.reasoning);
-      if ((aborted || engineDown || errOther) && cur && !had) { chat.pop(); renderChat(); }
+      if ((aborted || engineDown || cloudDown || errOther) && cur && !had) { chat.pop(); renderChat(); }
       if (aborted && chat.length) { $("chat-status").textContent = "stopped"; }
+      else if (cloudDown) { $("chat-status").textContent = "cloud offline - start the tunnel on the GLM Cloud tab."; $("chat-speed").textContent = ""; refreshChatCloud(); }
       else if (engineDown) { $("chat-status").textContent = "No model is running - start one on the Models tab."; $("chat-speed").textContent = ""; }
       else if (errOther) { $("chat-status").textContent = "Error: " + errOther; $("chat-speed").textContent = ""; }
       else if (usage != null || tok > 0) { updateChatSpeed(t0, tok, usage); }
@@ -1592,6 +2168,23 @@ PANEL = r"""<!doctype html>
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
   });
   loadChat(); renderChat();
+  try {
+    if (localStorage.getItem(CHAT_TARGET_KEY) === "cloud") $("chat-target").value = "cloud";
+  } catch (e) {}
+  if (chatTarget() === "cloud") $("chat-input").placeholder = "Message GLM-5.3-Flash on Colab...";
+  $("chat-target").onchange = () => {
+    try { localStorage.setItem(CHAT_TARGET_KEY, chatTarget()); } catch (e) {}
+    if (chatTarget() === "cloud") {
+      $("chat-input").placeholder = "Message GLM-5.3-Flash on Colab...";
+      refreshChatCloud();
+    } else {
+      $("chat-input").placeholder = "Message the local model...";
+      refresh();
+    }
+  };
+  setInterval(() => {
+    if (currentTab === "chat" && chatTarget() === "cloud") refreshChatCloud();
+  }, 10000);
 
   function markRunning(key) {
     for (const b of document.querySelectorAll(".mcard")) {
@@ -2270,6 +2863,326 @@ PANEL = r"""<!doctype html>
   $("cat-search").oninput = () => { catSearch = $("cat-search").value || ""; drawCatModels(); };
   $("cat-inst-hide").onclick = () => { $("cat-progress").hidden = true; };
 
+  const COLAB_EST = {
+    "2.51": "2.51: 98 GiB weights; ~10-12 min cold start; ~10.05 CU/hr",
+    "3.05": "3.05: balanced; ~10-12 min cold start; ~10.05 CU/hr",
+    "4.05": "4.05: quality; ~10-12 min cold start; ~10.05 CU/hr"
+  };
+  let colabEnv = null, colabStatus = null, colabBusyWas = false, colabSetupPoll = null;
+
+  function colabCheck(on) {
+    return on ? '<span style="color:var(--ok)">&#10003;</span>'
+              : '<span style="color:#f87171">&#10007;</span>';
+  }
+
+  function updateColabEstimate() {
+    const q = $("colab-quant").value;
+    $("colab-estimate").textContent = COLAB_EST[q] || COLAB_EST["2.51"];
+  }
+
+  function currentStartCmd() {
+    const c = (colabEnv && colabEnv.commands) || {};
+    let start = c.start || "";
+    const q = $("colab-quant") ? $("colab-quant").value : "";
+    const ctx = $("colab-ctx") ? $("colab-ctx").value : "";
+    if (start && q && ctx) {
+      start = start.replace(/(\.\/start\.sh\s+)\S+(\s+--ctx\s+)\d+/, "$1" + q + "$2" + ctx);
+    }
+    return start;
+  }
+
+  function renderColabCommands() {
+    const c = (colabEnv && colabEnv.commands) || {};
+    const lines = [];
+    if (c["install-cli"]) { lines.push("# install colab CLI", c["install-cli"]); }
+    if (c.key) { lines.push("# create SSH key", c.key); }
+    if (c.scripts) { lines.push("# get scripts", c.scripts); }
+    if (c.start) { lines.push("# start", currentStartCmd()); }
+    if (c.tunnel) { lines.push("# tunnel", c.tunnel); }
+    if (c.stop) { lines.push("# stop", c.stop); }
+    $("colab-cmds-pre").textContent = lines.join("\n");
+  }
+
+  function updateColabButtons() {
+    const env = colabEnv || {};
+    const st = colabStatus || {};
+    const busy = !!(st.busy || (st.setup && st.setup.busy));
+    const missing = [];
+    if (!env.wsl) missing.push("WSL");
+    if (!env.colab_ok) missing.push("colab CLI");
+    if (!env.repo) missing.push("scripts");
+    const all = missing.slice();
+    if (!env.key) all.push("SSH key");
+    $("colab-start").disabled = !!st.starting || missing.length > 0;
+    const tmiss = missing.slice();
+    if (!env.key) tmiss.push("SSH key");
+    $("colab-tunnel").disabled = !!st.starting || tmiss.length > 0;
+    $("colab-tunnel").title = env.key ? "" : "Needs ~/.ssh/id_ed25519_colab";
+    $("colab-missing").textContent = missing.length
+      ? "Missing: " + missing.join(", ") + ". Use the buttons to set them up."
+      : "";
+    $("colab-setup-btn").hidden = !all.length;
+    $("colab-setup-btn").disabled = busy;
+    $("colab-install-btn").disabled = busy || !!env.colab_ok;
+    $("colab-key-btn").disabled = busy || !!env.key;
+    $("colab-clone").disabled = busy || !!env.repo;
+    const cmds = env.commands || {};
+    $("colab-install-btn").title = cmds["install-cli"] || "";
+    $("colab-key-btn").title = cmds.key || "";
+    $("colab-clone").title = cmds.scripts || "";
+    $("colab-setup-btn").title = [cmds.key, cmds.scripts, cmds["install-cli"]]
+      .filter(Boolean).join(" && ");
+    const hint = $("colab-hint");
+    if (!all.length) {
+      hint.hidden = false;
+      hint.textContent = "Setup complete - press Start.";
+      hint.style.color = "var(--ok)";
+    } else {
+      hint.hidden = true;
+      hint.textContent = "";
+      hint.style.color = "";
+    }
+  }
+
+  function applyColabEnv(env) {
+    colabEnv = env || { wsl: false, home: "", colab: null, colab_ok: false,
+                        key: false, repo: false, git: false, ssh: false };
+    const rows = [["WSL", colabEnv.wsl], ["git", colabEnv.git], ["ssh", colabEnv.ssh],
+                  ["colab CLI", colabEnv.colab_ok], ["SSH key", colabEnv.key],
+                  ["scripts", colabEnv.repo]];
+    $("colab-prereq").innerHTML = rows.map((r) =>
+      "<span>" + escH(r[0]) + "</span><b>" + colabCheck(r[1]) + "</b>").join("");
+    renderColabCommands();
+    updateColabButtons();
+  }
+
+  function renderColab(st) {
+    colabStatus = st;
+    const badge = $("colab-badge");
+    if (st.starting) { badge.dataset.s = "warn"; badge.textContent = "starting"; }
+    else if (st.connected) { badge.dataset.s = "ok"; badge.textContent = "online"; }
+    else { badge.dataset.s = "idle"; badge.textContent = "offline"; }
+    const rows = [["Endpoint", st.endpoint || "--"]];
+    if (st.connected) {
+      rows.push(["Model", st.model_id || "--"]);
+      rows.push(["Context", st.context ? fmtN(st.context) : "--"]);
+    }
+    if (st.starting && st.name) rows.push(["Launching", st.name]);
+    kvRows($("colab-conn"), rows);
+    $("colab-log").textContent = st.tail || "(no log yet)";
+    $("colab-state").textContent = st.starting ? "starting " + (st.name || "")
+      : (st.rc != null ? "last start rc " + st.rc : "");
+    const setup = st.setup || {};
+    const busy = !!(setup.busy != null ? setup.busy : st.busy);
+    const step = setup.step != null ? setup.step : st.step;
+    const line = $("colab-setup-status");
+    if (busy) {
+      const tailText = String(setup.tail || "").trim().split("\n").filter(Boolean).slice(-1)[0] || "";
+      line.textContent = "Working: " + (step || "setup") + (tailText ? " - " + tailText : "");
+      line.style.color = "var(--warn)";
+    } else if (setup.rc != null) {
+      line.textContent = (setup.rc === 0 ? "Finished: " : "Failed: ") + (step || "setup") +
+        " (rc " + setup.rc + ")" + (setup.rc === 0 ? "" : " - see the log");
+      line.style.color = setup.rc === 0 ? "var(--ok)" : "#f87171";
+    } else {
+      line.textContent = "";
+      line.style.color = "";
+    }
+    if (!colabEnv) {
+      colabEnv = { wsl: false, home: "", colab: null, colab_ok: false,
+                   key: false, repo: false, git: false, ssh: false };
+    }
+    if (st.repo_ok != null) colabEnv.repo = !!st.repo_ok;
+    if (st.colab_ok != null) colabEnv.colab_ok = !!st.colab_ok;
+    applyColabEnv(colabEnv);
+    if (colabBusyWas && !busy) refreshColabEnv();
+    colabBusyWas = busy;
+  }
+
+  async function refreshColabStatus() {
+    try { renderColab(await api("/api/colab/status")); }
+    catch (e) {
+      const badge = $("colab-badge");
+      if (badge) { badge.dataset.s = "idle"; badge.textContent = "offline"; }
+    }
+  }
+
+  async function refreshColabEnv() {
+    try { applyColabEnv(await api("/api/colab/env")); }
+    catch (e) {
+      applyColabEnv({ wsl: false, home: "", colab: null, colab_ok: false,
+                      key: false, repo: false, git: false, ssh: false });
+    }
+  }
+
+  async function pollColabSetup() {
+    colabSetupPoll = null;
+    let st = null;
+    try { st = await api("/api/colab/status"); }
+    catch (e) { colabSetupPoll = setTimeout(pollColabSetup, 3000); return; }
+    renderColab(st);
+    if (st.busy || (st.setup && st.setup.busy)) {
+      colabSetupPoll = setTimeout(pollColabSetup, 3000);
+    } else {
+      refreshColabEnv();
+    }
+  }
+
+  function startColabPoll() {
+    if (colabSetupPoll) return;
+    pollColabSetup();
+  }
+
+  async function loadColabSettings() {
+    try {
+      const s = await api("/api/settings");
+      $("colab-quant").value = s.colab_quant || "2.51";
+      $("colab-ctx").value = String(s.colab_ctx || 131072);
+    } catch (e) {}
+    updateColabEstimate();
+    renderColabCommands();
+  }
+
+  async function loadColabOpencode() {
+    try {
+      const d = await api("/api/colab/opencode");
+      $("colab-oc-json").textContent = d.json || "";
+    } catch (e) {
+      $("colab-oc-json").textContent = "Could not build the snippet: " + e.message;
+    }
+  }
+
+  async function loadColabPage() {
+    updateColabEstimate();
+    await refreshColabEnv();
+    loadColabSettings();
+    loadColabOpencode();
+    refreshColabStatus();
+  }
+
+  $("colab-quant").onchange = () => { updateColabEstimate(); renderColabCommands(); };
+  $("colab-ctx").onchange = renderColabCommands;
+  $("colab-save").onclick = async () => {
+    const b = $("colab-save"); b.disabled = true;
+    $("colab-save-status").textContent = "Saving...";
+    try {
+      await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ colab_quant: $("colab-quant").value,
+                               colab_ctx: Number($("colab-ctx").value) }) });
+      $("colab-save-status").textContent = "Saved " + new Date().toLocaleTimeString() + ".";
+      loadColabOpencode();
+    } catch (e) { $("colab-save-status").textContent = "Save failed: " + e.message; }
+    b.disabled = false; updateColabEstimate();
+  };
+  $("colab-start").onclick = async () => {
+    const b = $("colab-start"); b.disabled = true;
+    $("colab-status").textContent = "Starting the G4 session...";
+    try {
+      await api("/api/colab/start", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ quant: $("colab-quant").value,
+                               ctx: Number($("colab-ctx").value) }) });
+      $("colab-status").textContent = "Start accepted - this bills the G4 while it runs.";
+      setTimeout(refreshColabStatus, 800);
+    } catch (e) { $("colab-status").textContent = "Start failed: " + e.message; }
+    b.disabled = false; updateColabButtons();
+  };
+  $("colab-tunnel").onclick = async () => {
+    const b = $("colab-tunnel"); b.disabled = true;
+    $("colab-status").textContent = "Opening the SSH tunnel...";
+    try {
+      await api("/api/colab/tunnel", { method: "POST" });
+      $("colab-status").textContent = "Tunnel request accepted.";
+      setTimeout(refreshColabStatus, 1500);
+    } catch (e) { $("colab-status").textContent = "Tunnel failed: " + e.message; }
+    b.disabled = false; updateColabButtons();
+  };
+  $("colab-stop").onclick = async () => {
+    if (!confirm("Stop the Colab session? Billing ends.")) return;
+    const b = $("colab-stop"); b.disabled = true;
+    $("colab-status").textContent = "Stopping the session...";
+    try {
+      const r = await api("/api/colab/stop", { method: "POST" });
+      $("colab-status").textContent = r.ok ? "Stopped - billing ended."
+        : "Stop exited with code " + r.rc + " - check the log.";
+    } catch (e) { $("colab-status").textContent = "Stop failed: " + e.message; }
+    b.disabled = false; refreshColabStatus();
+  };
+  $("colab-setup-btn").onclick = async () => {
+    const cmds = (colabEnv && colabEnv.commands) || {};
+    const line = [cmds.key, cmds.scripts, cmds["install-cli"]].filter(Boolean).join(" && ");
+    if (!line) { $("colab-setup-status").textContent = "Commands not loaded yet - reopen the tab."; return; }
+    if (!confirm("Run: " + line + "?")) return;
+    $("colab-setup-status").textContent = "Setting up (key, scripts, colab CLI)...";
+    $("colab-setup-status").style.color = "var(--warn)";
+    try {
+      await api("/api/colab/setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      startColabPoll();
+    } catch (e) { $("colab-setup-status").textContent = "Setup failed: " + e.message; }
+    updateColabButtons();
+  };
+  $("colab-install-btn").onclick = async () => {
+    const env = colabEnv || {};
+    if (env.colab_ok) return;
+    const cmd = ((env.commands || {})["install-cli"]) || "";
+    if (!cmd) { $("colab-setup-status").textContent = "Commands not loaded yet - reopen the tab."; return; }
+    if (!confirm("Run: " + cmd + "?")) return;
+    $("colab-setup-status").textContent = "Starting the colab CLI install...";
+    $("colab-setup-status").style.color = "var(--warn)";
+    try {
+      const r = await api("/api/colab/install-cli", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      if (r && r.already) {
+        $("colab-setup-status").textContent = "colab CLI already installed.";
+        $("colab-setup-status").style.color = "var(--ok)";
+        await refreshColabEnv();
+      } else {
+        startColabPoll();
+      }
+    } catch (e) { $("colab-setup-status").textContent = "Install failed: " + e.message; }
+    updateColabButtons();
+  };
+  $("colab-key-btn").onclick = async () => {
+    const env = colabEnv || {};
+    if (env.key) return;
+    const cmd = ((env.commands || {}).key) || "";
+    if (!cmd) { $("colab-setup-status").textContent = "Commands not loaded yet - reopen the tab."; return; }
+    if (!confirm("Run: " + cmd + "?")) return;
+    $("colab-setup-status").textContent = "Creating the SSH key...";
+    $("colab-setup-status").style.color = "var(--warn)";
+    try {
+      const r = await api("/api/colab/key", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      $("colab-setup-status").textContent = r.ok ? "SSH key ready." : "SSH key failed (rc " + r.rc + ") - see the log.";
+      $("colab-setup-status").style.color = r.ok ? "var(--ok)" : "#f87171";
+      await refreshColabEnv();
+    } catch (e) { $("colab-setup-status").textContent = "SSH key failed: " + e.message; }
+    updateColabButtons();
+  };
+  $("colab-clone").onclick = async () => {
+    const env = colabEnv || {};
+    if (env.repo) return;
+    const cmd = ((env.commands || {}).scripts) || "";
+    if (!cmd) { $("colab-setup-status").textContent = "Commands not loaded yet - reopen the tab."; return; }
+    if (!confirm("Run: " + cmd + "?")) return;
+    $("colab-setup-status").textContent = "Cloning scripts...";
+    $("colab-setup-status").style.color = "var(--warn)";
+    startColabPoll();
+    try {
+      const r = await api("/api/colab/clone", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      $("colab-setup-status").textContent = r.ok ? "Scripts ready." : "Clone failed - see the log.";
+      $("colab-setup-status").style.color = r.ok ? "var(--ok)" : "#f87171";
+      await refreshColabEnv();
+      refreshColabStatus();
+    } catch (e) { $("colab-setup-status").textContent = "Clone failed: " + e.message; }
+    updateColabButtons();
+  };
+  $("colab-cmds-copy").onclick = async () => {
+    const ok = await copyText($("colab-cmds-pre").textContent || "");
+    $("colab-cmds-status").textContent = ok ? "Copied." : "Copy failed - select the text.";
+  };
+  $("colab-oc-copy").onclick = async () => {
+    const ok = await copyText($("colab-oc-json").textContent || "");
+    $("colab-oc-status").textContent = ok ? "Copied." : "Copy failed - select the text.";
+  };
+
   loadAdv(); bindAdv();
   bindSettings();
   loadPresets(); loadOpencode();
@@ -2387,6 +3300,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(opencode_status())
         if path == "/api/settings":
             return self._json(load_settings())
+        if path == "/api/colab/env":
+            env = colab_env()
+            env["commands"] = colab_commands()
+            return self._json(env)
+        if path == "/api/colab/status":
+            return self._json(colab_status())
+        if path == "/api/colab/opencode":
+            return self._json(colab_opencode())
         if path == "/api/version":
             return self._json(version_info())
         if path == "/api/autostart":
@@ -2429,21 +3350,41 @@ class Handler(BaseHTTPRequestHandler):
             eff = str(body.get("reasoning_effort") or "high")
             if eff not in ("high", "off"):
                 eff = "high"
-            st = engine_status()
-            if not st.get("serving") or not st.get("model_id"):
-                return self._json({"error": "engine-not-running"}, 503)
-            payload = json.dumps({"model": st["model_id"], "messages": msgs,
-                                  "max_tokens": mt, "temperature": temp,
-                                  "reasoning_effort": eff, "stream": True}).encode()
-            req = urllib.request.Request(ENGINE + "/v1/chat/completions",
-                                         data=payload, method="POST")
+            target = "cloud" if str(body.get("target") or "") == "cloud" else "local"
+            if target == "cloud":
+                base = load_settings()["colab_base"].rstrip("/")
+                model_id = None
+                try:
+                    with urllib.request.urlopen(base + "/models", timeout=3) as r:
+                        md = json.load(r)
+                    model_id = ((md.get("data") or [{}])[0] or {}).get("id")
+                except Exception:  # noqa: BLE001
+                    model_id = None
+                if not model_id:
+                    return self._json({"error": "cloud-not-connected"}, 503)
+                payload_obj = {"model": model_id, "messages": msgs,
+                               "max_tokens": mt, "temperature": temp,
+                               "stream": True}
+                upstream_url = base + "/chat/completions"
+                upstream_err = "cloud-not-connected"
+            else:
+                st = engine_status()
+                if not st.get("serving") or not st.get("model_id"):
+                    return self._json({"error": "engine-not-running"}, 503)
+                payload_obj = {"model": st["model_id"], "messages": msgs,
+                               "max_tokens": mt, "temperature": temp,
+                               "reasoning_effort": eff, "stream": True}
+                upstream_url = ENGINE + "/v1/chat/completions"
+                upstream_err = "engine-not-running"
+            payload = json.dumps(payload_obj).encode()
+            req = urllib.request.Request(upstream_url, data=payload, method="POST")
             req.add_header("Content-Type", "application/json")
             try:
                 upstream = urllib.request.urlopen(req, timeout=900)
             except urllib.error.HTTPError as e:
                 return self._json({"error": "engine HTTP %s" % e.code}, e.code)
             except Exception:  # noqa: BLE001
-                return self._json({"error": "engine-not-running"}, 503)
+                return self._json({"error": upstream_err}, 503)
             self.send_response(200)
             self._cors()
             self.send_header("Content-Type", "text/event-stream")
@@ -2527,6 +3468,27 @@ class Handler(BaseHTTPRequestHandler):
             return self._proxy("POST", "/unload", b"{}", timeout=60)
         if path == "/api/engine/load":
             return self._proxy("POST", "/load", b"{}", timeout=300)
+        if path == "/api/colab/clone":
+            payload, code = colab_clone(bool(body.get("dry_run")))
+            return self._json(payload, code)
+        if path == "/api/colab/install-cli":
+            payload, code = colab_install_cli(bool(body.get("dry_run")))
+            return self._json(payload, code)
+        if path == "/api/colab/key":
+            payload, code = colab_key(bool(body.get("dry_run")))
+            return self._json(payload, code)
+        if path == "/api/colab/setup":
+            payload, code = colab_setup_start(bool(body.get("dry_run")))
+            return self._json(payload, code)
+        if path == "/api/colab/start":
+            payload, code = colab_start(body.get("quant"), body.get("ctx"))
+            return self._json(payload, code)
+        if path == "/api/colab/tunnel":
+            payload, code = colab_tunnel()
+            return self._json(payload, code)
+        if path == "/api/colab/stop":
+            payload, code = colab_stop()
+            return self._json(payload, code)
         if path == "/api/settings":
             cur = load_settings()
             model_key = body.get("default_model", cur["default_model"])
