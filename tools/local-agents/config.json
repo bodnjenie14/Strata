@@ -1,5 +1,5 @@
 {
-  "model": "strata/qwen4-35b-a3b-q8_0",
+  "model": "strata/qwen4-35b-a3b-uncensored-q8",
   "maxConcurrent": 1,
   "defaultWait": false,
   "enforceEdits": false,

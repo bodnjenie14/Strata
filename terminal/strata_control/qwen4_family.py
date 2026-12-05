@@ -330,6 +330,7 @@ BUILD_ABOUT = {
     "UD-IQ4_XS": "Unsloth's UD-IQ4_XS GGUF of the model (community-supported): faster, fits fully on a 24 GB card; prepared for the engine at install",
     "UD-IQ3_XXS": "Unsloth's UD-IQ3_XXS GGUF of the model (community-supported): the smallest, for 12 to 16 GB cards; prepared for the engine at install",
     "Q8_0": "Unsloth's Q8_0 GGUF of the model (community-supported): the reference-quality pick, largest and slowest; prepared for the engine at install",
+    "Uncensored-Q8": "OpenUncensored's Qwen4-35B-A3B Uncensored/abliterated Q8_0 GGUF (single file, Apache-2.0); prepared for the engine at install",
     "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
     "Balanced": "the middle build: for a 24 GB graphics card",
     "Ultra": "the best quality: for a card of 32 GB or more",
@@ -340,7 +341,7 @@ BUILD_ABOUT = {
 #: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
 #: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
 #: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
-GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "Q8_0")      # Unsloth's quants (owner 2026-12-04: "all quants able to be picked"); the first is the default pick
+GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "Q8_0", "Uncensored-Q8")      # Unsloth's quants (owner 2026-12-04: "all quants able to be picked"); the first is the default pick
 GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
@@ -359,6 +360,9 @@ GGUF_QUANTS = {
     "Q8_0": {"title": "Q8_0 (Unsloth GGUF)", "hint": "the reference-quality pick (largest, slowest)", "top1": 0.99, "kl": 0.0, "vram_min_gib": 16.0, "extra_gb": 42.0, "trunk_view": 37_000_000_000, "pack": 1_500_000_000,
              "shard1": ("Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", 38_232_743_776, "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8"),
              "shard2": ("Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", 21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e")},
+    "Uncensored-Q8": {"title": "Uncensored Q8_0 (OpenUncensored GGUF)", "hint": "uncensored/abliterated, single-file Q8_0", "top1": 0.99, "kl": 0.0, "vram_min_gib": 16.0, "extra_gb": 39.5, "trunk_view": 37_642_223_168, "pack": 1_000_000_000,
+             "shard1": ("Qwen4-35B-A3B-Uncensored-Q8_0.gguf", 59_402_710_592, "5bfd1e957ebb901c1737ba6253f1fa1aa4bf1047355a06c4903d48028eb3580f"),
+             "shard2": ("Qwen4-35B-A3B-Uncensored-Q8_0.gguf", 59_402_710_592, "5bfd1e957ebb901c1737ba6253f1fa1aa4bf1047355a06c4903d48028eb3580f")},
 }
 #: the files every quant shares, by role -> (local name, bytes, sha256).  Shard 2 (the PLE / n-gram table, IQ4_NL) is BYTE-IDENTICAL in all three quants: ONE local name and one download per folder (it keeps the
 #: name it always had, so an existing UD-Q4_K_XL install is already complete); the picture reader is one file at the repo root; `mtp` is Unsloth's optional sidecar (the drafter is built, see GGUF_MTP_CHAIN).

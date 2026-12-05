@@ -51,7 +51,7 @@ AGENTD_SCRIPT = os.path.join(AGENTD_DIR, "agentd.js")
 AGENTD_LOG = os.path.join(LOGS_DIR, "agentd.out.log")
 AGENTD_OC_LOG = os.path.join(LOGS_DIR, "opencode-agentd.log")
 DEFAULTS = {"kv": "int8", "mtp": "off", "vision": "off", "parallel": 1,
-            "effort": "high", "idle": "off", "default_model": "Q8_0",
+            "effort": "high", "idle": "off", "default_model": "Uncensored-Q8",
             "default_context": 262144, "theme": "dark", "mcp_enabled": True,
             "colab_quant": "2.51", "colab_ctx": 131072,
             "colab_session": "glm53", "colab_port": 18100,
@@ -70,11 +70,11 @@ IDLE_SECONDS = {"off": 0, "1": 60, "5": 300, "15": 900, "30": 1800}
 IDLE_FROM_SETTINGS = {"off": "off", "60": "1", "300": "5", "900": "15", "1800": "30"}
 
 MODELS = [
-    {"key": "Q8_0", "name": "Qwen4-35B-A3B Q8_0", "meta": "Qwen4 - 60 GB - best quality",
-     "label": "Qwen4-35B-A3B Q8_0 - 60 GB, best quality", "family": "qwen4-35b-a3b",
-     "path": r"D:\qwen\models\qwen4-q8-unsloth",
-     "shard1": "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
-     "api": "qwen4-35b-a3b-q8_0", "ctx": GGUF_CTX,
+    {"key": "Uncensored-Q8", "name": "Qwen4-35B-A3B Uncensored Q8_0", "meta": "Qwen4 - 55 GB - uncensored/abliterated",
+     "label": "Qwen4-35B-A3B Uncensored Q8_0 - 55 GB, uncensored", "family": "qwen4-35b-a3b",
+     "path": r"D:\qwen\models\qwen4-uncensored",
+     "shard1": "Qwen4-35B-A3B-Uncensored-Q8_0.gguf",
+     "api": "qwen4-35b-a3b-uncensored-q8", "ctx": GGUF_CTX,
      "est": {"ram_base_gb": 52.0, "vram_base_gb": 14.8, "kv_kb_per_token": 10.6}},
     {"key": "UD-IQ4_XS", "name": "Qwen3.8-Flash-Next UD-IQ4_XS", "meta": "Flash-Next - 87 GB",
      "label": "Qwen3.8-Flash-Next UD-IQ4_XS - 87 GB", "family": "unsloth",
@@ -91,7 +91,7 @@ MODELS = [
 INSTALL_LOG = r"G:\qwen\logs\panel-install.log"
 RAM_FIT_LIMIT_GB = 90.0
 GGUF_DISK_FACTOR = 1.08
-INSTALLED_CATALOG = {("Qwen4", "Q8_0"), ("Qwen3.8-Flash-Next", "UD-IQ4_XS"),
+INSTALLED_CATALOG = {("Qwen3.8-Flash-Next", "UD-IQ4_XS"),
                      ("Inkling", "SQ-15")}
 # Curated picks for this PC (96 GB RAM, RTX 5070 Ti 16 GB, Gen5 NVMe).  The reason
 # is shown as-is; recommended is true only while the fit allows it.
