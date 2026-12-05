@@ -34,6 +34,7 @@ GGUF_CTX = [65536, 131072, 262144, 524288, 1048576]
 
 MODELS_DIR = r"G:\qwen\models"
 PRESETS = r"G:\qwen\panel\presets.json"
+HIDDEN = r"G:\qwen\panel\hidden-models.json"
 OPENCODE = r"C:\Users\bodwo\.config\opencode\opencode.json"
 EXPECTED_MODELS = ["qwen4-35b-a3b-q8_0", "qwen3.8-flash-next-ud-iq4_xs",
                    "inkling-2-mini-sq-15"]
@@ -696,6 +697,26 @@ def list_trunks():
         pass
     out.sort(key=lambda x: x["size"], reverse=True)
     return out
+
+
+def load_hidden():
+    try:
+        with open(HIDDEN, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return [str(x) for x in d] if isinstance(d, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def save_hidden(keys):
+    try:
+        os.makedirs(os.path.dirname(HIDDEN), exist_ok=True)
+        tmp = HIDDEN + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(list(keys), f, indent=1, ensure_ascii=True)
+        os.replace(tmp, HIDDEN)
+    except OSError:
+        pass
 
 
 def load_presets():
@@ -1643,7 +1664,7 @@ PANEL = r"""<!doctype html>
     <div class="grid">
       <div class="card">
         <div class="cardhead">
-          <span>Model <span id="modelcount" class="muted" style="font-weight:400;text-transform:none"></span></span>
+          <span>Model <span id="modelcount" class="muted" style="font-weight:400;text-transform:none"></span> <button class="btn" id="restore-models" type="button" hidden>Restore deleted</button></span>
           <span class="presetbar">
             <select id="preset-sel" title="Saved presets"></select>
             <button class="btn" id="preset-apply" type="button">Apply</button>
@@ -2228,6 +2249,7 @@ PANEL = r"""<!doctype html>
     try {
       const data = await api("/api/models");
       models = data.models;
+      if ($("restore-models")) $("restore-models").hidden = !(data.hidden_count > 0);
       let saved = null;
       try { saved = localStorage.getItem("bodsaipanel.model"); } catch (e) {}
       sel = (saved && models.some((m) => m.key === saved)) ? saved : (models[0] && models[0].key);
@@ -2748,6 +2770,10 @@ PANEL = r"""<!doctype html>
     try { await api("/api/stop", { method: "POST" }); } catch (e) { $("status").textContent = "Stop failed: " + e.message; }
     if (currentTab === "monitor") showMonOff();
     setTimeout(refresh, 800);
+  };
+  $("restore-models").onclick = async () => {
+    try { await api("/api/unhide-models", { method: "POST" }); await loadModels(); await refresh(); }
+    catch (e) { $("status").textContent = "Restore failed: " + e.message; }
   };
   $("delete-model").onclick = async () => {
     const m = selected(); if (!m) return;
@@ -4281,15 +4307,18 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             return self._send(PANEL.encode(), "text/html; charset=utf-8")
         if path == "/api/models":
+            hidden = load_hidden()
             out = []
             for m in MODELS:
+                if m["key"] in hidden:
+                    continue
                 ready = True if not m["shard1"] else os.path.isfile(
                     os.path.join(m["path"], m["shard1"]))
                 out.append({"key": m["key"], "name": m["name"], "meta": m["meta"],
                             "label": m["label"], "ready": ready, "api": m["api"],
                             "contexts": m["ctx"], "max_context": max(m["ctx"]),
                             "est": m.get("est", {})})
-            return self._json({"models": out})
+            return self._json({"models": out, "hidden_count": len(hidden)})
         if path == "/api/state":
             st = engine_status()
             with lock:
@@ -4576,16 +4605,17 @@ class Handler(BaseHTTPRequestHandler):
             if not inside or target_abs == root:
                 return self._json({"error": "model folder is outside the models directory"}, 400)
             freed = 0
-            try:
-                for base, _dirs, names in os.walk(target_abs):
-                    for n in names:
-                        try:
-                            freed += os.path.getsize(os.path.join(base, n))
-                        except OSError:
-                            pass
-                shutil.rmtree(target_abs)
-            except OSError as e:
-                return self._json({"error": str(e)}, 500)
+            if os.path.isdir(target_abs):
+                try:
+                    for base, _dirs, names in os.walk(target_abs):
+                        for n in names:
+                            try:
+                                freed += os.path.getsize(os.path.join(base, n))
+                            except OSError:
+                                pass
+                    shutil.rmtree(target_abs)
+                except OSError as e:
+                    return self._json({"error": str(e)}, 500)
             pack = str(m.get("pack") or "")
             if pack and os.path.basename(pack) == pack:
                 pd = os.path.join(DATA, "packs", pack)
@@ -4600,7 +4630,14 @@ class Handler(BaseHTTPRequestHandler):
                         shutil.rmtree(pd)
                     except OSError:
                         pass
-            return self._json({"ok": True, "model": m["key"], "freed_gb": round(freed / 2**30, 2)})
+            hidden = load_hidden()
+            if m["key"] not in hidden:
+                hidden.append(m["key"])
+                save_hidden(hidden)
+            return self._json({"ok": True, "model": m["key"], "freed_gb": round(freed / 2**30, 2), "hidden": True})
+        if path == "/api/unhide-models":
+            save_hidden([])
+            return self._json({"ok": True})
         if path == "/api/free-trunk":
             raw = str(body.get("name") or "")
             name = os.path.basename(raw)
