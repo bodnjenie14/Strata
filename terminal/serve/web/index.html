@@ -27,6 +27,8 @@
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-image"/></svg><span data-i18n="tab.images">Images</span></button>
     <button class="st-tab" role="tab" id="tab-btn-monitor" aria-controls="view-monitor" aria-selected="false" data-tab="monitor">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-activity"/></svg><span data-i18n="tab.monitor">Monitor</span></button>
+    <button class="st-tab" role="tab" id="tab-btn-models" aria-controls="view-models" aria-selected="false" data-tab="models">
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-settings"/></svg><span>Models</span></button>
     <button class="st-tab" role="tab" id="tab-btn-experts" aria-controls="view-experts" aria-selected="false" data-tab="experts" hidden>
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-experts"/></svg><span>Experts</span></button>
     <button class="st-tab" role="tab" id="tab-btn-about" aria-controls="view-about" aria-selected="false" data-tab="about">
@@ -207,6 +209,33 @@
     </div>
   </section>
 
+  <!-- ============================ Models (local switcher; added) ============================ -->
+  <section class="view view--models" id="view-models" role="tabpanel" aria-labelledby="tab-btn-models" hidden>
+    <div class="about">
+      <div class="st-card">
+        <span class="card-title">Model and context</span>
+        <p class="muted small">Stops the running model and starts the chosen build on port 8080. The rest of this page keeps working; reload it once the new model is ready.</p>
+        <div class="img-row">
+          <label class="st-field">Model
+            <select class="st-input" id="qm-model"></select></label>
+          <label class="st-field">Context window
+            <select class="st-input" id="qm-context">
+              <option value="65536">64K</option>
+              <option value="131072">128K</option>
+              <option value="262144" selected>256K</option>
+              <option value="524288">512K</option>
+              <option value="1048576">1M</option>
+            </select></label>
+          <button class="st-btn st-btn--primary" id="qm-start" type="button">Start</button>
+          <button class="st-btn st-btn--secondary" id="qm-stop" type="button">Stop</button>
+        </div>
+        <span class="composer-hint" id="qm-status">Checking&hellip;</span>
+        <p class="muted small" id="qm-detail"></p>
+        <p class="muted small">Models with no files yet download on first start. The switcher&rsquo;s helper runs on 127.0.0.1:8099 (start it with tools/strata-control/start-panel.bat).</p>
+      </div>
+    </div>
+  </section>
+
   <!-- ============================ Experts (#5723; English only, like Monitor) ============================ -->
   <section class="view view--experts" id="view-experts" role="tabpanel" aria-labelledby="tab-btn-experts" hidden>
     <div class="experts">
@@ -350,5 +379,6 @@
 <script src="web/experts.js"></script>
 <script src="web/chats-ui.js"></script>
 <script src="web/app.js"></script>
+<script src="web/models.js"></script>
 </body>
 </html>

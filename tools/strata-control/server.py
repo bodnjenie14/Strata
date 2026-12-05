@@ -1,0 +1,2626 @@
+#!/usr/bin/env python3
+"""BoDsAiPaNeL - local model control panel.
+
+Runs on its own (no model loaded, ~25 MB of RAM) at http://127.0.0.1:8099/.
+From the page you can start/stop local builds on port 8080 and pick the
+context window.  The page keeps working while no model is running.
+Pure stdlib; no packages needed.
+"""
+import ctypes
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+STRATA = r"C:\Users\bodwo\AppData\Local\Strata\terminal\current\bin\strata.cmd"
+DATA = r"G:\qwen\strata"
+LOG = r"G:\qwen\logs\panel-launch.log"
+PIDFILE = r"G:\qwen\panel\helper.pid"
+ENGINE = "http://127.0.0.1:8080"
+HOST, PORT = "127.0.0.1", 8099
+
+GGUF_CTX = [65536, 131072, 262144, 524288, 1048576]
+
+MODELS_DIR = r"G:\qwen\models"
+PRESETS = r"G:\qwen\panel\presets.json"
+OPENCODE = r"C:\Users\bodwo\.config\opencode\opencode.json"
+EXPECTED_MODELS = ["qwen4-35b-a3b-q8_0", "qwen3.8-flash-next-ud-iq4_xs",
+                   "inkling-2-mini-sq-15"]
+
+SETTINGS_PATH = r"G:\qwen\panel\settings.json"
+AUTOSTART_TASK = "BoDsAiPaNeL"
+AUTOSTART_ON = r"G:\qwen\panel\autostart-on.ps1"
+AUTOSTART_OFF = r"G:\qwen\panel\autostart-off.ps1"
+PANEL_DIR = r"G:\qwen\panel"
+LOGS_DIR = r"G:\qwen\logs"
+FOLDERS = {"models": MODELS_DIR, "data": DATA, "panel": PANEL_DIR, "logs": LOGS_DIR}
+DEFAULTS = {"kv": "int8", "mtp": "off", "vision": "off", "parallel": 1,
+            "effort": "high", "idle": "off", "default_model": "Q8_0",
+            "default_context": 262144, "theme": "dark"}
+
+ADV = {
+    "kv": (("int8", "q4_0"), "int8"),
+    "mtp": (("off", "on"), "off"),
+    "vision": (("off", "on"), "off"),
+    "parallel": (("1", "2", "3", "4"), "1"),
+    "effort": (("high", "off"), "high"),
+    "idle": (("off", "1", "5", "15", "30"), "off"),
+}
+IDLE_SECONDS = {"off": 0, "1": 60, "5": 300, "15": 900, "30": 1800}
+IDLE_FROM_SETTINGS = {"off": "off", "60": "1", "300": "5", "900": "15", "1800": "30"}
+
+MODELS = [
+    {"key": "Q8_0", "name": "Qwen4-35B-A3B Q8_0", "meta": "Qwen4 - 60 GB - best quality",
+     "label": "Qwen4-35B-A3B Q8_0 - 60 GB, best quality", "family": "qwen4-35b-a3b",
+     "path": r"G:\qwen\models\qwen4-q8-unsloth",
+     "shard1": "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+     "api": "qwen4-35b-a3b-q8_0", "ctx": GGUF_CTX,
+     "est": {"ram_base_gb": 52.0, "vram_base_gb": 14.8, "kv_kb_per_token": 10.6}},
+    {"key": "UD-IQ4_XS", "name": "Qwen3.8-Flash-Next UD-IQ4_XS", "meta": "Flash-Next - 87 GB",
+     "label": "Qwen3.8-Flash-Next UD-IQ4_XS - 87 GB", "family": "unsloth",
+     "path": None, "shard1": None,
+     "api": "qwen3.8-flash-next-ud-iq4_xs", "ctx": [65536, 131072, 262144, 524288],
+     "est": {"ram_base_gb": 62.0, "vram_base_gb": 14.8, "kv_kb_per_token": 12.0}},
+    {"key": "SQ-15", "name": "Inkling-2-Mini SQ-15", "meta": "Inkling - 14 GB - fast",
+     "label": "Inkling-2-Mini SQ-15 - 14 GB, fast", "family": "inkling-2-mini",
+     "path": None, "shard1": None,
+     "api": "inkling-2-mini-sq-15", "ctx": [65536, 131072, 262144],
+     "est": {"ram_base_gb": 2.5, "vram_base_gb": 13.8, "kv_kb_per_token": 6.0}},
+]
+
+INSTALL_LOG = r"G:\qwen\logs\panel-install.log"
+RAM_FIT_LIMIT_GB = 90.0
+GGUF_DISK_FACTOR = 1.08
+INSTALLED_CATALOG = {("Qwen4", "Q8_0"), ("Qwen3.8-Flash-Next", "UD-IQ4_XS"),
+                     ("Inkling", "SQ-15")}
+# Curated picks for this PC (96 GB RAM, RTX 5070 Ti 16 GB, Gen5 NVMe).  The reason
+# is shown as-is; recommended is true only while the fit allows it.
+CURATED_REASONS = {
+    ("Qwen3.8-Flash-Next", "UD-IQ4_XS"): "Installed; best quality that keeps all 60 GB of experts in RAM.",
+    ("Qwen4", "Q8_0"): "Installed; the fastest full-quality 35B.",
+    ("Inkling", "SQ-15"): "Installed; fast and small.",
+    ("Qwen3.6", "UD-Q6_K_XL"): "32.6 GB; strong daily driver, fits easily.",
+    ("Ornith", "Q6_K"): "29.2 GB; fast alternative.",
+    ("Qwen3.8-Flash-Next", "IQ2_XS"): "68 GB; big-model value if the disk allows.",
+    ("Hy4-Flash", "SQ-64"): "62 GB; 220B-A12B if you want the biggest that fits RAM.",
+    ("Ling-3.2-Air", "SQ-96"): "86.8 GB; 262K context, SSD-tiered.",
+}
+
+
+def cat(family, variant, build, size_gb, ram_gb, note, tags, install_family,
+        fmt="gguf", context_max=None, arena_gb=None, install_model=None):
+    out = {"family": family, "variant": variant, "build": build,
+           "size_gb": size_gb, "ram_gb": ram_gb, "note": note,
+           "tags": list(tags), "install_family": install_family,
+           "install_model": install_model or build, "format": fmt,
+           "context_max": context_max}
+    if arena_gb is not None:
+        out["arena_gb"] = arena_gb
+    return out
+
+
+# Sizes are the decimal GB figures of setup.py MODELS, QWEN36_FILES, ORNITH_FILES,
+# inkling_fit.BUILDS, hy4_fit/hy4_gguf BUILDS, ling32_fit.FILE_GB and
+# qwen4_family's .strata / GGUF tables.  ram_gb is the table figure where one
+# exists, else a floor (file size plus the OS/context reserve).
+CATALOG = [
+    cat("Qwen4", "strata", "Compact", 11.5, 18.0,
+        "smallest .strata build: for a 12-16 GB card or limited memory",
+        ["strata", "small"], "qwen4-35b-a3b", "strata", 1048576),
+    cat("Qwen4", "strata", "Balanced", 22.6, 29.0,
+        "middle .strata build: for a 24 GB card",
+        ["strata", "quality"], "qwen4-35b-a3b", "strata", 1048576),
+    cat("Qwen4", "strata", "Ultra", 28.1, 34.0,
+        "best .strata quality: for a 32 GB or larger card",
+        ["strata", "quality"], "qwen4-35b-a3b", "strata", 1048576),
+    cat("Qwen4", "unsloth", "UD-Q4_K_XL", 36.2, 39.0,
+        "Unsloth's default GGUF pick (top-1 0.9769 against BF16)",
+        ["gguf", "unsloth"], "qwen4-35b-a3b", "gguf", 1048576),
+    cat("Qwen4", "unsloth", "UD-IQ4_XS", 32.0, 35.0,
+        "Unsloth GGUF, faster, fits fully on a 24 GB card",
+        ["gguf", "unsloth"], "qwen4-35b-a3b", "gguf", 1048576),
+    cat("Qwen4", "unsloth", "UD-IQ3_XXS", 28.7, 32.0,
+        "Unsloth GGUF, the smallest, for 12-16 GB cards",
+        ["gguf", "unsloth"], "qwen4-35b-a3b", "gguf", 1048576),
+    cat("Qwen4", "unsloth", "Q8_0", 60.0, 64.0,
+        "Unsloth Q8_0 GGUF: reference-quality pick, largest and slowest",
+        ["gguf", "unsloth", "quality"], "qwen4-35b-a3b", "gguf", 1048576),
+]
+
+_FLASH = [
+    ("Qwen3.8-Flash-Next", "qwen", "Q2_0", 66.4, 48.0, 34.0,
+     "2-bit, the fastest", ("fast",)),
+    ("Qwen3.8-Flash-Next", "qwen", "IQ2_XS", 68.0, 48.0, 35.5,
+     "2-bit i-quant, a little better quality, close in speed", ("value",)),
+    ("Qwen3.8-Flash-Next", "qwen", "IQ3_XXS", 75.8, 60.0, 42.9,
+     "3-bit i-quant, better quality, slower (more CPU work per token)", ("quality",)),
+    ("Qwen3.8-Flash-Next", "qwen", "IQ3_S", 83.6, 62.0, 50.3,
+     "3.5-bit i-quant, the best quality (matches the full model), the slowest",
+     ("quality",)),
+    ("Qwen3.8-Flash-Next", "coder", "IQ1_M", 58.4, 32.0, 23.4,
+     "the Coder's only size: half the experts, stored like IQ3_S",
+     ("coder", "fast")),
+    ("Qwen3.8-Flash-Next", "unsloth", "UD-IQ1_M", 68.0, 48.0, 34.8,
+     "~1-bit (Unsloth Dynamic v3.1), the smallest Flash download", ("small",)),
+    ("Qwen3.8-Flash-Next", "unsloth", "UD-Q2_0", 70.5, 48.0, 37.4,
+     "2-bit (Unsloth Dynamic v3.1)", ("fast",)),
+    ("Qwen3.8-Flash-Next", "unsloth", "UD-IQ2_XS", 75.8, 48.0, 42.3,
+     "2-bit i-quant (Unsloth Dynamic v3.1)", ("value",)),
+    ("Qwen3.8-Flash-Next", "unsloth", "UD-Q2_K_XL", 79.6, 48.0, 46.0,
+     "2-bit (Unsloth Dynamic v3.1) with some 3-bit experts", ("value",)),
+    ("Qwen3.8-Flash-Next", "unsloth", "UD-IQ3_XXS", 83.6, 48.0, 50.3,
+     "3-bit i-quant (Unsloth Dynamic v3.1)", ("quality",)),
+    ("Qwen3.8-Flash-Next", "unsloth", "UD-Q3_K_XL", 89.5, 48.0, 56.2,
+     "3-bit (Unsloth Dynamic v3.1) with some 4-bit experts", ("quality",)),
+    ("Qwen3.8-Flash-Next", "unsloth", "UD-IQ4_XS", 93.7, 48.0, 59.5,
+     "~4-bit i-quant (Unsloth Dynamic), between IQ3_S and UD-Q4_K_XL",
+     ("quality", "unsloth")),
+    ("Qwen3.8-Flash-Next", "unsloth", "UD-Q4_K_XL", 111.3, 48.0, 77.0,
+     "4-bit (Unsloth Dynamic): K-quant experts", ("quality",)),
+    ("Qwen3.8-Flash-Next", "unsloth", "UD-Q5_K_XL", 158.3, 108.0, 98.4,
+     "5-bit (Unsloth Dynamic): Q5_K experts with Q8_0 downs", ("big",)),
+    ("Qwen3.8-Flash-Next", "unsloth", "UD-Q6_K_XL", 169.2, 118.0, 109.2,
+     "6-bit (Unsloth Dynamic): Q6_K experts with Q8_0 downs", ("big",)),
+    ("Qwen3.8-Flash-Next", "unsloth", "Q8_0", 188.2, 136.0, 128.3,
+     "8-bit, the reference quality (every expert Q8_0)", ("big",)),
+    ("Gyro", "gyro", "Gyro-S", 58.5, 27.6, 25.8,
+     "smallest option (27.6 GB of VRAM+RAM); lower quality, Q2_0 decodes faster",
+     ("nvidia", "small")),
+    ("Gyro", "gyro", "Gyro-M", 92.0, 35.0, 32.1,
+     "about IQ3_XXS quality with ~20% less GPU memory (35 GB of VRAM+RAM)",
+     ("nvidia",)),
+    ("Qwen3.8-Flash-Next", "nvfp4", "NVFP4", 128.0, 80.0, 68.0,
+     "best quality of the NVFP4 versions (GPTQ pack); RTX 50 FP4 cores",
+     ("nvidia", "fp4")),
+    ("Qwen3.8-Flash-Next", "nvfp4", "NVFP4-NVIDIA", 128.0, 80.0, 68.0,
+     "NVIDIA's own NVFP4 checkpoint (plain rounding), same size and speed as NVFP4",
+     ("nvidia", "fp4")),
+    ("Qwen3.8-Flash-Next", "nvfp4", "NVFP4-QAD", 102.2, 80.0, 68.0,
+     "NVIDIA's FP4 trained for FP4: slightly faster on short prompts; 102 GB download plus 110 GB prepare",
+     ("nvidia", "fp4")),
+]
+CATALOG += [cat(f, v, b, s, r, n, t, v,
+                "pack" if v == "nvfp4" else "gguf", 262144, a)
+            for f, v, b, s, r, a, n, t in _FLASH]
+
+CATALOG += [
+    cat("Qwen3.6", "unsloth", "UD-Q4_K_XL", 22.9, 32.0,
+        "4-bit Unsloth Dynamic, the smallest", ["gguf", "mtp"],
+        "qwen36", "gguf"),
+    cat("Qwen3.6", "unsloth", "UD-Q6_K_XL", 32.6, 44.0,
+        "6-bit Unsloth Dynamic, closer to the full model", ["gguf", "mtp"],
+        "qwen36", "gguf"),
+    cat("Qwen3.6", "unsloth", "Q8_0", 37.8, 52.0,
+        "8-bit, the closest to the full model", ["gguf", "mtp"],
+        "qwen36", "gguf"),
+    cat("Ornith", "ornith", "Q4_K_M", 21.7, 21.7,
+        "4-bit, the smallest", ["gguf", "mtp"], "ornith", "gguf"),
+    cat("Ornith", "ornith", "Q5_K_M", 25.3, 25.3,
+        "5-bit", ["gguf", "mtp"], "ornith", "gguf"),
+    cat("Ornith", "ornith", "Q6_K", 29.2, 29.2,
+        "6-bit, closer to the full model", ["gguf", "mtp"], "ornith", "gguf"),
+    cat("Ornith", "ornith", "Q8_0", 37.8, 37.8,
+        "8-bit, the closest to the full model", ["gguf", "mtp"], "ornith", "gguf"),
+    cat("Inkling", "strata", "SQ-20", 19.4, 20.0,
+        "lossless native SF4+MX8 build (0.00000 KLD)", ["strata", "quality"],
+        "inkling-2-mini", "strata", 1048576),
+    cat("Inkling", "strata", "SQ-15", 14.35, 15.0,
+        "flagship 16 GB GPU / 12 GB hybrid quality build", ["strata", "fast"],
+        "inkling-2-mini", "strata", 1048576),
+    cat("Inkling", "strata", "SQ-10", 10.5, 11.0,
+        "compact 12 GB 100%-VRAM build", ["strata", "small"],
+        "inkling-2-mini", "strata", 1048576),
+    cat("Inkling", "gguf", "GSQ-RCO-IQ3_S", 11.4, 12.0,
+        "ISTA-DASLab GSQ-RCO GGUF, 3.50 bits per weight", ["gguf"],
+        "inkling-2-mini", "gguf", 1048576),
+    cat("Inkling", "gguf", "UD-Q4_K_XL", 17.6, 18.0,
+        "Unsloth Dynamic GGUF (basic support)", ["gguf"],
+        "inkling-2-mini", "gguf", 1048576),
+    cat("Hy4-Flash", "strata", "SQ-64", 62.0, 68.0,
+        "Strata .strata build for 64 GiB PCs; 220B-A12B", ["strata", "huge"],
+        "hy4-flash", "strata", 131072),
+    cat("Hy4-Flash", "strata", "SQ-96", 89.4, 96.0,
+        "Strata .strata build for 96 GiB PCs; 220B-A12B", ["strata", "huge"],
+        "hy4-flash", "strata", 131072),
+    cat("Hy4-Flash", "strata", "SQ-128", 113.6, 120.0,
+        "Strata .strata build for 128 GiB PCs; best quality", ["strata", "huge"],
+        "hy4-flash", "strata", 131072),
+    cat("Hy4-Flash", "gguf", "Q4_K_M_MTP_Q8_0", 164.8, 128.0,
+        "AngelSlim GGUF, full expert set with MTP; wants ~128 GB RAM",
+        ["gguf", "nvidia", "huge"], "hy4-flash", "gguf", 131072),
+    cat("Hy4-Flash", "gguf", "Q4_K_M_MTP_Q8_0_Prune25", 141.4, 96.0,
+        "AngelSlim GGUF, a quarter of the experts pruned; ~96 GB RAM",
+        ["gguf", "nvidia", "huge"], "hy4-flash", "gguf", 131072),
+    cat("Ling-3.2-Air", "strata", "SQ-96", 86.8, 92.0,
+        "104B-A7.4B hybrid KDA+MLA MoE; 262K context, SSD-tiered",
+        ["strata", "long-context"], "ling-3.2-air", "strata", 262144),
+]
+
+install_lock = threading.Lock()
+install_state = {"installing": False, "name": None, "rc": None}
+
+lock = threading.Lock()
+state = {"starting": False, "rc": None, "key": None, "ctx": None}
+last_serving = {"seen": False, "key": None, "api": None, "context": 0}
+
+
+def by_key(k):
+    return next((m for m in MODELS if m["key"] == k), None)
+
+
+def by_api(a):
+    return next((m for m in MODELS if m["api"] == a), None)
+
+
+def _read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _whole(value, lo, hi):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if lo <= n <= hi else None
+
+
+def _clean_setting(key, value, model_key):
+    if key == "kv":
+        return value if value in ("int8", "q4_0") else None
+    if key in ("mtp", "vision"):
+        return value if value in ("off", "on") else None
+    if key == "effort":
+        return value if value in ("high", "off") else None
+    if key == "parallel":
+        return _whole(value, 1, 4)
+    if key == "idle":
+        v = str(value)
+        return v if v in ("off", "60", "300", "900", "1800") else None
+    if key == "default_model":
+        return value if by_key(value) else None
+    if key == "default_context":
+        try:
+            v = int(value)
+        except (TypeError, ValueError):
+            return None
+        m = by_key(model_key)
+        return v if m and v in m["ctx"] else None
+    if key == "theme":
+        return value if value in ("dark", "light") else None
+    return None
+
+
+def load_settings():
+    out = dict(DEFAULTS)
+    raw = _read_json(SETTINGS_PATH)
+    if isinstance(raw, dict):
+        mk = raw.get("default_model")
+        if not by_key(mk):
+            mk = out["default_model"]
+        for key in DEFAULTS:
+            if key in raw:
+                val = _clean_setting(key, raw[key], mk)
+                if val is not None:
+                    out[key] = val
+    m = by_key(out["default_model"])
+    if m and out["default_context"] not in m["ctx"]:
+        out["default_context"] = min(m["ctx"], key=lambda c: abs(c - out["default_context"]))
+    return out
+
+
+def save_settings(d):
+    try:
+        os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+        tmp = SETTINGS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=1, ensure_ascii=True)
+        os.replace(tmp, SETTINGS_PATH)
+        return True
+    except OSError:
+        return False
+
+
+def strata_version():
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        p = subprocess.run(["cmd", "/c", STRATA, "--version"], capture_output=True,
+                           text=True, timeout=5, creationflags=flags,
+                           stdin=subprocess.DEVNULL)
+        text = (p.stdout or "").strip() or (p.stderr or "").strip()
+        line = text.splitlines()[0].strip() if text else ""
+        return line or "unknown"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def version_info():
+    return {"panel": "1.1", "python": sys.version.split()[0],
+            "strata": strata_version(), "port": PORT, "engine": 8080}
+
+
+def autostart_state():
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        p = subprocess.run(["schtasks", "/Query", "/TN", AUTOSTART_TASK],
+                           capture_output=True, text=True, timeout=15,
+                           creationflags=flags, stdin=subprocess.DEVNULL)
+        return {"enabled": p.returncode == 0}
+    except Exception:  # noqa: BLE001
+        return {"enabled": False}
+
+
+def apply_autostart(on):
+    script = AUTOSTART_ON if on else AUTOSTART_OFF
+    if not os.path.isfile(script):
+        return False, "missing " + os.path.basename(script)
+    try:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                            "-File", script], capture_output=True, text=True,
+                           timeout=60, creationflags=flags, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return False, "powershell timed out after 60s"
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
+    if p.returncode != 0:
+        detail = (p.stderr or "").strip() or (p.stdout or "").strip() or ("exit code %d" % p.returncode)
+        return False, (detail.splitlines()[0].strip() if detail else "failed")
+    return True, ""
+
+
+def engine_status():
+    try:
+        with urllib.request.urlopen(ENGINE + "/v1/models", timeout=3) as r:
+            d = json.load(r)
+        m = (d.get("data") or [{}])[0]
+        return {"serving": True, "model_id": m.get("id"),
+                "context": m.get("context_length") or 0}
+    except Exception:
+        return {"serving": False, "model_id": None, "context": 0}
+
+
+def sys_mem():
+    if os.name != "nt":
+        return {}
+
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+    st = MEMORYSTATUSEX()
+    st.dwLength = ctypes.sizeof(st)
+    try:
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+        return {"ram_total_gb": round(st.ullTotalPhys / 2**30, 1),
+                "ram_free_gb": round(st.ullAvailPhys / 2**30, 1),
+                "ram_pct": int(st.dwMemoryLoad)}
+    except Exception:
+        return {}
+
+
+def gpu_info():
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        line = (out.stdout or "").strip().splitlines()[0]
+        name, used, total, util = [x.strip() for x in line.split(",", 3)]
+        return {"gpu_name": name, "vram_used_mb": int(used),
+                "vram_total_mb": int(total), "gpu_util": int(util)}
+    except Exception:
+        return {}
+
+
+def tail(n=1800):
+    try:
+        with open(LOG, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - n))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def launch_cmd(model, ctx, opts):
+    args = [STRATA, "launch", "--family", model.get("family", "qwen4-35b-a3b"), "--model", model["key"]]
+    if model["path"]:
+        args += ["--model-path", model["path"]]
+    args += ["--context", str(ctx), "--data-dir", DATA, "--tune", "skip", "--access", "local",
+             "--port", "8080", "--yes", "--no-tui", "--restart",
+             "--kv", opts["kv"], "--mtp", opts["mtp"], "--vision", opts["vision"],
+             "--parallel", opts["parallel"], "--effort", opts["effort"]]
+    idle = IDLE_SECONDS.get(opts.get("idle", "off"), 0)
+    if idle:
+        args += ["--set", "idle-unload=%d" % idle]
+    else:
+        args += ["--set", "idle-unload=off"]
+    return ["cmd", "/c"] + args
+
+
+def run_start(model, ctx, opts):
+    rc = -1
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "ab") as out:
+            out.write(("\n=== start %s ctx=%s kv=%s mtp=%s vision=%s parallel=%s effort=%s idle=%s ===\n"
+                       % (model["key"], ctx, opts["kv"], opts["mtp"], opts["vision"],
+                          opts["parallel"], opts["effort"], opts.get("idle", "off"))).encode())
+            out.flush()
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            p = subprocess.Popen(launch_cmd(model, ctx, opts), stdout=out,
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                 creationflags=flags)
+            rc = p.wait()
+    except Exception as e:  # noqa: BLE001
+        try:
+            with open(LOG, "ab") as out:
+                out.write(("start failed: %r\n" % (e,)).encode())
+        except OSError:
+            pass
+    with lock:
+        state.update(starting=False, rc=rc)
+
+
+def clean_opts(body):
+    out = {}
+    for key, (allowed, default) in ADV.items():
+        raw = body.get(key)
+        val = default if raw is None else str(raw)
+        out[key] = val if val in allowed else default
+    return out
+
+
+def disk_g():
+    try:
+        u = shutil.disk_usage("G:\\")
+        return {"free_gb": round(u.free / 2**30, 1),
+                "used_gb": round(u.used / 2**30, 1),
+                "total_gb": round(u.total / 2**30, 1),
+                "pct": int(round(100.0 * u.used / u.total)) if u.total else 0}
+    except OSError:
+        return {}
+
+
+def _gb(v):
+    return ("%.1f" % float(v)).rstrip("0").rstrip(".")
+
+
+def install_line(entry):
+    return ('"%s" install --family %s --model %s --data-dir "%s" '
+            "--vision no --mtp off --drafter off --yes --no-start"
+            % (STRATA, entry["install_family"], entry["install_model"], DATA))
+
+
+def install_argv(entry):
+    return ["cmd", "/c", STRATA, "install", "--family", entry["install_family"],
+            "--model", entry["install_model"], "--data-dir", DATA, "--vision", "no",
+            "--mtp", "off", "--drafter", "off", "--yes", "--no-start"]
+
+
+def find_catalog(family, build):
+    for entry in CATALOG:
+        if (family in (entry["install_family"], entry["family"], entry["variant"])
+                and build in (entry["install_model"], entry["build"])):
+            return entry
+    return None
+
+
+def install_tail(n=1500):
+    try:
+        with open(INSTALL_LOG, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - n))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def run_install(entry):
+    rc = -1
+    try:
+        os.makedirs(os.path.dirname(INSTALL_LOG), exist_ok=True)
+        with open(INSTALL_LOG, "ab") as out:
+            out.write(("\n=== install %s / %s at %s ===\n"
+                       % (entry["family"], entry["build"],
+                          time.strftime("%Y-%m-%d %H:%M:%S"))).encode())
+            out.write((install_line(entry) + "\n").encode())
+            out.flush()
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            p = subprocess.Popen(install_argv(entry), stdout=out,
+                                 stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, creationflags=flags)
+            rc = p.wait()
+    except Exception as e:  # noqa: BLE001
+        try:
+            with open(INSTALL_LOG, "ab") as out:
+                out.write(("install failed: %r\n" % (e,)).encode())
+        except OSError:
+            pass
+    with install_lock:
+        install_state.update(installing=False, rc=rc)
+
+
+def catalog_payload():
+    """The static catalog plus this PC's fit.  No engine calls, no directory scans."""
+    free = disk_g().get("free_gb") or 0.0
+    mem = sys_mem()
+    gpu = gpu_info()
+    models = []
+    for entry in CATALOG:
+        disk_gb = round(entry["size_gb"]
+                        * (GGUF_DISK_FACTOR if entry["format"] == "gguf" else 1.0), 1)
+        if entry["ram_gb"] > RAM_FIT_LIMIT_GB:
+            fit = "needs-ram"
+        elif disk_gb > free:
+            fit = "needs-disk"
+        elif (entry["ram_gb"] > RAM_FIT_LIMIT_GB - 6
+              or (free and disk_gb > free * 0.9)):
+            fit = "tight"
+        else:
+            fit = "ok"
+        curated = CURATED_REASONS.get((entry["family"], entry["build"]))
+        recommended = curated is not None and fit in ("ok", "tight")
+        if curated is not None:
+            reason = curated
+        elif fit == "ok":
+            reason = "Fits: %s GB on disk, ~%s GB RAM." % (_gb(disk_gb), _gb(entry["ram_gb"]))
+        elif fit == "tight":
+            reason = ("Tight fit: %s GB of %s GB free disk, ~%s GB RAM."
+                      % (_gb(disk_gb), _gb(free), _gb(entry["ram_gb"])))
+        elif fit == "needs-disk":
+            reason = ("Needs %s GB more disk (%s GB total, %s GB free)."
+                      % (_gb(disk_gb - free), _gb(disk_gb), _gb(free)))
+        else:
+            reason = ("Needs more RAM than %s GB (asks ~%s GB)."
+                      % (_gb(RAM_FIT_LIMIT_GB), _gb(entry["ram_gb"])))
+        item = dict(entry)
+        item.update({"disk_gb": disk_gb, "fit": fit, "recommended": recommended,
+                     "reason": reason, "installed": (entry["family"], entry["build"])
+                     in INSTALLED_CATALOG, "install_cmd": install_line(entry)})
+        models.append(item)
+    rank = {"ok": 0, "tight": 0, "needs-disk": 1, "needs-ram": 2}
+    models.sort(key=lambda m: (0 if m["recommended"] else 1,
+                               rank.get(m["fit"], 3), m["size_gb"],
+                               m["family"], m["build"]))
+    counts = {}
+    for entry in CATALOG:
+        counts[entry["family"]] = counts.get(entry["family"], 0) + 1
+    return {"ram_total_gb": mem.get("ram_total_gb") or 0.0,
+            "vram_total_mb": gpu.get("vram_total_mb") or 0,
+            "disk_free_gb": free, "ram_limit_gb": RAM_FIT_LIMIT_GB,
+            "families": [{"name": k, "count": counts[k]} for k in sorted(counts)],
+            "models": models}
+
+
+def list_trunks():
+    out = []
+    try:
+        for entry in os.scandir(MODELS_DIR):
+            if not entry.is_dir():
+                continue
+            try:
+                for f in os.scandir(entry.path):
+                    if f.is_file() and f.name.startswith("trunk40") and f.name.endswith(".gguf"):
+                        out.append({"name": f.name, "sub": entry.name, "size": f.stat().st_size})
+            except OSError:
+                continue
+    except OSError:
+        pass
+    out.sort(key=lambda x: x["size"], reverse=True)
+    return out
+
+
+def load_presets():
+    try:
+        with open(PRESETS, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_presets(d):
+    try:
+        os.makedirs(os.path.dirname(PRESETS), exist_ok=True)
+        tmp = PRESETS + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=1, ensure_ascii=True)
+        os.replace(tmp, PRESETS)
+        return True
+    except OSError:
+        return False
+
+
+def opencode_status():
+    try:
+        with open(OPENCODE, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError) as e:
+        return {"ok": False, "provider_found": False, "models": [],
+                "expected": EXPECTED_MODELS, "missing": list(EXPECTED_MODELS), "error": str(e)}
+    prov = cfg.get("provider") or {}
+    strata = prov.get("strata") or {}
+    ids = list((strata.get("models") or {}).keys())
+    missing = [x for x in EXPECTED_MODELS if x not in ids]
+    return {"ok": True, "provider_found": "strata" in prov, "models": ids,
+            "expected": EXPECTED_MODELS, "missing": missing}
+
+
+def run_bench(prompt, max_tokens):
+    try:
+        with urllib.request.urlopen(ENGINE + "/v1/models", timeout=4) as r:
+            md = json.load(r)
+        model = ((md.get("data") or [{}])[0]).get("id")
+        if not model:
+            return {"error": "engine returned no model"}, 502
+    except Exception:  # noqa: BLE001
+        return {"error": "engine-not-running"}, 503
+    payload = json.dumps({"model": model,
+                          "messages": [{"role": "user", "content": prompt}],
+                          "max_tokens": max_tokens, "temperature": 0.7,
+                          "reasoning_effort": "off"}).encode()
+    req = urllib.request.Request(ENGINE + "/v1/chat/completions", data=payload, method="POST")
+    req.add_header("Content-Type", "application/json")
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=900) as r:
+            resp = json.load(r)
+    except urllib.error.HTTPError as e:
+        return {"error": "engine HTTP %s" % e.code}, 502
+    except Exception:  # noqa: BLE001
+        return {"error": "engine-not-running"}, 503
+    secs = max(1e-6, time.time() - t0)
+    choice = (resp.get("choices") or [{}])[0]
+    content = ((choice.get("message") or {}).get("content") or "")[:400]
+    usage = resp.get("usage") or {}
+    comp = usage.get("completion_tokens")
+    ptok = usage.get("prompt_tokens")
+    tps = round(comp / secs, 2) if isinstance(comp, (int, float)) else None
+    return {"ok": True, "model_id": model, "content": content,
+            "completion_tokens": comp, "prompt_tokens": ptok,
+            "seconds": round(secs, 3), "tok_per_s": tps}, 200
+
+
+PANEL = r"""<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BoDsAiPaNeL</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23141821'/%3E%3Cpath d='M32 10 L54 21 L32 32 L10 21 Z' fill='%2393c5fd'/%3E%3Cpath d='M10 27 L32 38 L54 27 L54 33 L32 44 L10 33 Z' fill='%2338bdf8'/%3E%3Cpath d='M10 40 L32 51 L54 40 L54 47 L32 58 L10 47 Z' fill='%232563eb'/%3E%3C/svg%3E">
+<style>
+  :root{
+    --bg:#070a0f; --card:#0f141c; --card2:#151b26; --ink:#eef2f8; --muted:#8d97a8;
+    --line:rgba(255,255,255,.075); --pri:#6366f1; --pri2:#22d3ee; --pri-ink:#fff;
+    --ok:#34d399; --warn:#fbbf24; --bar:rgba(255,255,255,.08); --accent:#22d3ee;
+    --glow:rgba(99,102,241,.35); --ring:rgba(99,102,241,.55);
+  }
+  [data-theme="light"]{
+    --bg:#eef1f6; --card:#ffffff; --card2:#f6f8fc; --ink:#121722; --muted:#5f6a7d;
+    --line:rgba(15,23,42,.10); --pri:#4f46e5; --pri2:#0891b2; --accent:#0891b2;
+    --bar:rgba(15,23,42,.08); --glow:rgba(79,70,229,.22); --ring:rgba(79,70,229,.45);
+  }
+  *{box-sizing:border-box}
+  ::selection{background:rgba(99,102,241,.35)}
+  html{scrollbar-color:rgba(255,255,255,.16) transparent}
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14);border-radius:8px;border:2px solid transparent;background-clip:content-box}
+  ::-webkit-scrollbar-track{background:transparent}
+  body{margin:0;padding-left:88px;min-height:100vh;color:var(--ink);
+       font:14px/1.5 "Segoe UI Variable","Segoe UI",system-ui,sans-serif;
+       background:
+         radial-gradient(1100px 600px at 85% -10%, rgba(34,211,238,.10), transparent 55%),
+         radial-gradient(900px 520px at -8% 105%, rgba(99,102,241,.14), transparent 60%),
+         var(--bg);
+       background-attachment:fixed;background-repeat:no-repeat;}
+  body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;opacity:.035;
+       background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");
+       background-size:160px 160px;}
+  body::after{content:"";position:fixed;right:-120px;bottom:-90px;width:640px;height:640px;pointer-events:none;
+       z-index:0;opacity:.045;
+       background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cpath d='M128 34 L214 78 L128 122 L42 78 Z' fill='%2338bdf8'/%3E%3Cpath d='M42 100 L128 144 L214 100 L214 118 L128 162 L42 118 Z' fill='%236366f1'/%3E%3Cpath d='M42 144 L128 188 L214 144 L214 166 L128 210 L42 166 Z' fill='%231e40af'/%3E%3C/svg%3E") center/contain no-repeat;}
+  .rail{position:fixed;inset:0 auto 0 0;width:88px;display:flex;flex-direction:column;align-items:center;
+        gap:6px;padding:16px 8px 14px;z-index:30;border-right:1px solid var(--line);
+        background:linear-gradient(180deg,rgba(16,21,30,.92),rgba(8,11,16,.96));backdrop-filter:blur(14px)}
+  [data-theme="light"] .rail{background:linear-gradient(180deg,rgba(255,255,255,.94),rgba(244,246,250,.97))}
+  .rail-logo svg{width:42px;height:42px;display:block;filter:drop-shadow(0 4px 14px rgba(99,102,241,.35))}
+  .rail-nav{display:flex;flex-direction:column;gap:6px;width:100%;margin-top:18px}
+  .rail-btn{display:flex;flex-direction:column;align-items:center;gap:5px;padding:11px 4px;width:100%;
+            border:1px solid transparent;border-radius:13px;background:transparent;color:var(--muted);
+            cursor:pointer;font:inherit;font-size:10.5px;font-weight:600;letter-spacing:.2px;transition:.16s}
+  .rail-btn svg{width:22px;height:22px}
+  .rail-btn:hover{background:rgba(255,255,255,.05);color:var(--ink)}
+  .rail-btn[aria-selected="true"]{color:#fff;
+            background:linear-gradient(180deg,rgba(99,102,241,.32),rgba(34,211,238,.10));
+            border-color:rgba(99,102,241,.45);
+            box-shadow:0 6px 24px var(--glow),inset 0 1px 0 rgba(255,255,255,.12)}
+  [data-theme="light"] .rail-btn[aria-selected="true"]{color:#312e81}
+  .rail-bottom{margin-top:auto}
+  header{display:flex;align-items:center;gap:14px;padding:16px 30px;position:sticky;top:0;z-index:20;
+         border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--bg) 72%,transparent);
+         backdrop-filter:blur(14px)}
+  .brand{display:flex;align-items:center;gap:12px}
+  h1{font-size:19px;margin:0;font-weight:700;letter-spacing:.2px;
+     background:linear-gradient(90deg,#ffffff,#b6c2d9);-webkit-background-clip:text;background-clip:text;color:transparent}
+  [data-theme="light"] h1{background:linear-gradient(90deg,#0f172a,#3b4a66);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .sub{display:block;font-size:10.5px;color:var(--muted);letter-spacing:1.4px;text-transform:uppercase;margin-top:2px}
+  .spacer{flex:1}
+  .pill{display:inline-flex;align-items:center;gap:8px;padding:7px 14px;border:1px solid var(--line);
+        border-radius:999px;font-size:12px;color:var(--muted);background:var(--card2)}
+  .dot{width:8px;height:8px;border-radius:50%;background:#6b7280}
+  .dot.on{background:var(--ok);box-shadow:0 0 10px rgba(52,211,153,.8)}
+  .dot.busy{background:var(--warn);animation:pulse 1.1s infinite}
+  @keyframes pulse{50%{opacity:.3}}
+  .iconbtn{width:38px;height:38px;border-radius:12px;border:1px solid var(--line);background:var(--card2);
+           color:var(--ink);cursor:pointer;font-size:16px;transition:.15s}
+  .iconbtn:hover{border-color:rgba(99,102,241,.5);box-shadow:0 0 18px var(--glow)}
+  main{max-width:1120px;margin:26px auto 80px;padding:0 26px;position:relative;z-index:1;animation:fade .25s ease}
+  @keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+  .grid{display:grid;grid-template-columns:1fr 340px;gap:18px;align-items:start}
+  @media(max-width:900px){
+    body{padding-left:0;padding-bottom:78px}
+    .rail{inset:auto 0 0 0;width:auto;height:66px;flex-direction:row;justify-content:center;padding:6px;
+          border-right:0;border-top:1px solid var(--line)}
+    .rail-logo{display:none}
+    .rail-nav{flex-direction:row;margin:0;width:auto;gap:6px}
+    .rail-btn{width:88px;flex-direction:row;justify-content:center;padding:9px 6px}
+    .rail-bottom{margin:0 0 0 8px}
+    main{padding:0 16px 30px}
+    .grid{grid-template-columns:1fr}
+  }
+  .card{position:relative;border:1px solid var(--line);border-radius:18px;padding:18px;
+        background:linear-gradient(180deg,var(--card),color-mix(in srgb,var(--card) 84%,#000 16%));
+        box-shadow:0 1px 0 rgba(255,255,255,.045) inset,0 14px 40px rgba(0,0,0,.22)}
+  [data-theme="light"] .card{background:linear-gradient(180deg,#ffffff,#f8fafd);
+        box-shadow:0 1px 0 #ffffff inset,0 12px 30px rgba(15,23,42,.06)}
+  .cardhead{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:11px;
+            font-weight:700;letter-spacing:1.1px;text-transform:uppercase;color:var(--muted);margin-bottom:14px}
+  .models{display:flex;flex-direction:column;gap:10px}
+  .mcard{display:flex;align-items:center;gap:13px;text-align:left;padding:14px;border-radius:14px;
+         border:1px solid var(--line);background:var(--card2);color:var(--ink);cursor:pointer;
+         font:inherit;transition:border-color .16s,transform .16s,box-shadow .16s}
+  .mcard:hover{border-color:rgba(99,102,241,.45);transform:translateY(-1px)}
+  .mcard.sel{border-color:var(--ring);box-shadow:0 0 0 1px var(--ring) inset,0 10px 30px var(--glow)}
+  .radio{width:18px;height:18px;border-radius:50%;border:2px solid var(--line);flex:0 0 auto;position:relative;transition:.15s}
+  .mcard.sel .radio{border-color:var(--pri)}
+  .mcard.sel .radio:after{content:"";position:absolute;inset:3px;border-radius:50%;
+        background:linear-gradient(135deg,var(--pri),var(--pri2));box-shadow:0 0 10px var(--glow)}
+  .mbody{display:flex;flex-direction:column;gap:2px;min-width:0}
+  .mname{font-weight:650;font-size:14.5px}
+  .mmeta{font-size:12px;color:var(--muted)}
+  .mtag{margin-left:auto;font-size:10px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;
+        color:#04140c;background:linear-gradient(135deg,#34d399,#22d3ee);padding:4px 9px;border-radius:999px}
+  .seg{display:flex;flex-wrap:wrap;gap:8px}
+  .seg button{padding:8px 15px;border-radius:11px;border:1px solid var(--line);background:var(--card2);
+              color:var(--muted);cursor:pointer;font:inherit;font-weight:650;font-size:12.5px;transition:.14s}
+  .seg button:hover{border-color:rgba(99,102,241,.4);color:var(--ink)}
+  .seg button[aria-pressed="true"]{background:linear-gradient(135deg,var(--pri),#7c3aed);border-color:transparent;color:#fff;
+              box-shadow:0 6px 20px var(--glow)}
+  .est{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:14px}
+  .echip{display:flex;flex-direction:column;gap:1px;background:var(--card2);border:1px solid var(--line);
+         border-radius:12px;padding:8px 13px;min-width:100px}
+  .echip span{font-size:10px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted)}
+  .echip b{font-size:14px}
+  .efit{font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.6px;padding:6px 11px;
+        border-radius:999px;margin-left:auto;border:1px solid transparent}
+  .efit[data-s="ok"]{background:rgba(52,211,153,.15);color:var(--ok);border-color:rgba(52,211,153,.35)}
+  .efit[data-s="tight"]{background:rgba(251,191,36,.15);color:var(--warn);border-color:rgba(251,191,36,.35)}
+  .efit[data-s="over"]{background:rgba(239,68,68,.16);color:#f87171;border-color:rgba(239,68,68,.35)}
+  .estnote{font-size:11.5px;color:var(--muted);margin:8px 0 0}
+  .actions{display:flex;align-items:center;gap:10px;margin-top:16px;flex-wrap:wrap}
+  button.btn{font:inherit;font-weight:650;padding:10px 20px;border-radius:12px;border:1px solid var(--line);
+             background:var(--card2);color:var(--ink);cursor:pointer;transition:.15s}
+  button.btn:hover{border-color:rgba(99,102,241,.45)}
+  button.btn.primary{background:linear-gradient(135deg,var(--pri),#7c3aed);border-color:transparent;color:#fff;
+             box-shadow:0 8px 24px var(--glow)}
+  button.btn.primary:hover{filter:brightness(1.08)}
+  button.btn:disabled{opacity:.45;cursor:default;box-shadow:none;filter:none}
+  .status{font-size:13px;color:var(--muted);flex:1 1 240px;min-width:200px}
+  .status b{color:var(--ink)}
+  details{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
+  summary{cursor:pointer;color:var(--muted);font-size:12.5px;user-select:none}
+  summary:hover{color:var(--ink)}
+  pre{white-space:pre-wrap;word-break:break-word;font:11.5px/1.5 Consolas,monospace;background:var(--bg);
+      border:1px solid var(--line);border-radius:12px;padding:11px;max-height:220px;overflow:auto;margin:8px 0 0}
+  .bar{height:10px;border-radius:8px;background:var(--bar);overflow:hidden;margin:8px 0 12px}
+  .bar>div{height:100%;width:0;background:linear-gradient(90deg,var(--pri),var(--pri2));
+           transition:width .5s cubic-bezier(.2,.7,.3,1)}
+  .kv{display:grid;grid-template-columns:1fr auto;gap:4px 12px;font-size:13px;color:var(--muted)}
+  .kv b{color:var(--ink);font-weight:650;font-variant-numeric:tabular-nums}
+  code{background:var(--bg);border:1px solid var(--line);padding:1px 6px;border-radius:7px;font-size:12px}
+  a{color:var(--accent)}
+  .hint{color:var(--muted);font-size:12.5px;line-height:1.65}
+  .hint b{color:var(--ink)}
+  .badge{font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.6px;padding:5px 11px;
+         border-radius:999px;border:1px solid var(--line);background:var(--card2);color:var(--muted)}
+  .badge[data-s="generating"]{color:var(--ok);border-color:rgba(52,211,153,.45)}
+  .badge[data-s="reading"]{color:#60a5fa;border-color:rgba(96,165,250,.45)}
+  .badge[data-s="queued"],.badge[data-s="unloaded"]{color:var(--warn);border-color:rgba(251,191,36,.45)}
+  .badge[data-s="ok"]{color:var(--ok);border-color:rgba(52,211,153,.45)}
+  .badge[data-s="bad"]{color:#f87171;border-color:rgba(239,68,68,.45)}
+  .badge[data-s="warn"]{color:var(--warn);border-color:rgba(251,191,36,.45)}
+  .monstate{display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap;font-size:13.5px;margin-bottom:10px}
+  .big{display:flex;align-items:baseline;gap:6px;margin:6px 0 10px}
+  .big b{font-size:40px;line-height:1;font-weight:750;font-variant-numeric:tabular-nums;
+         background:linear-gradient(135deg,#ffffff,var(--pri2));-webkit-background-clip:text;background-clip:text;color:transparent}
+  [data-theme="light"] .big b{background:linear-gradient(135deg,#0f172a,var(--pri));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .big span{color:var(--muted);font-size:12px}
+  .spark{width:100%;height:52px;margin-top:10px;display:block}
+  .spark polyline{fill:none;stroke:var(--pri2);stroke-width:2;vector-effect:non-scaling-stroke;
+                  filter:drop-shadow(0 0 6px rgba(34,211,238,.5))}
+  .tablewrap{overflow:auto}
+  .tbl{width:100%;border-collapse:collapse;font-size:12.5px}
+  .tbl th,.tbl td{padding:8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+  .tbl th{color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.8px;font-weight:700}
+  .tbl .n{text-align:right;font-variant-numeric:tabular-nums}
+  .tbl tbody tr:hover{background:rgba(255,255,255,.03)}
+  .tbl tr:last-child td{border-bottom:0}
+  iframe{width:100%;height:680px;border:1px solid var(--line);border-radius:14px;background:#fff}
+  .monmsg{color:var(--muted);font-size:13px}
+  .muted{color:var(--muted)}
+  input[type=number],input[type=text],select,textarea{background:var(--card2);border:1px solid var(--line);
+    color:var(--ink);border-radius:11px;padding:8px 11px;font:inherit;font-size:13px;transition:.14s}
+  input:focus,select:focus,textarea:focus{outline:none;border-color:var(--ring);box-shadow:0 0 0 3px rgba(99,102,241,.18)}
+  textarea{width:100%;resize:vertical;min-height:62px;line-height:1.5}
+  select{cursor:pointer}
+  .fld{display:flex;flex-direction:column;gap:5px;font-size:10.5px;text-transform:uppercase;
+       letter-spacing:.7px;color:var(--muted)}
+  .presetbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .cardhead .btn{padding:5px 10px;font-size:11.5px;font-weight:650;text-transform:none}
+  .cardhead select{text-transform:none;font-weight:600}
+  .advgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-top:12px}
+  .trow{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--line)}
+  .trow:last-child{border-bottom:0}
+  .tname{flex:1;min-width:0;font-size:12.5px;word-break:break-word}
+  .tsize{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .chatwrap{display:flex;flex-direction:column;gap:14px}
+  .chathead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12.5px;color:var(--muted)}
+  .chathead b{color:var(--ink);font-weight:650}
+  .chatlog{display:flex;flex-direction:column;gap:12px;overflow-y:auto;max-height:60vh;
+           min-height:180px;padding:6px 4px}
+  .msg{max-width:82%;padding:12px 15px;border-radius:16px;border:1px solid var(--line);
+       white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:1.55;
+       box-shadow:0 6px 18px rgba(0,0,0,.15)}
+  .msg.user{align-self:flex-end;border-color:transparent;color:#fff;
+            background:linear-gradient(135deg,var(--pri),#7c3aed);border-bottom-right-radius:5px}
+  .msg.assistant{align-self:flex-start;background:var(--card2);border-bottom-left-radius:5px}
+  .msg .role,.think .role{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.7px;
+                          font-weight:800;opacity:.6;margin-bottom:5px}
+  .think{align-self:flex-start;max-width:82%;background:var(--bg);border:1px solid var(--line);
+         border-left:3px solid rgba(99,102,241,.6);border-radius:12px;padding:10px 13px;color:var(--muted);
+         font-size:12.5px;font-style:italic;white-space:pre-wrap;word-break:break-word;line-height:1.5}
+  .think .role{font-style:normal}
+  .chatempty{align-self:center;margin:auto;color:var(--muted);font-size:14px;text-align:center;padding:44px 0}
+  .composer{display:flex;flex-direction:column;gap:10px}
+  .composer textarea{min-height:56px}
+  .chatbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  @media(max-width:640px){.rail-btn{width:64px;font-size:0}.rail-btn svg{width:24px;height:24px}.rail-btn span{display:none}}
+  .badge.rec{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,transparent)}
+  .catcard{padding:14px}
+  .cathead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px}
+</style>
+</head>
+<body>
+<aside class="rail">
+  <div class="rail-logo" title="BoDsAiPaNeL">
+    <svg viewBox="0 0 64 64" aria-hidden="true">
+      <rect width="64" height="64" rx="15" fill="#0f1520"/>
+      <path d="M32 10 L54 21 L32 32 L10 21 Z" fill="#93c5fd"/>
+      <path d="M10 27 L32 38 L54 27 L54 33 L32 44 L10 33 Z" fill="#38bdf8"/>
+      <path d="M10 40 L32 51 L54 40 L54 47 L32 58 L10 47 Z" fill="#6366f1"/>
+    </svg>
+  </div>
+  <nav class="rail-nav" role="tablist" aria-label="Views">
+    <button class="tab rail-btn" role="tab" data-tab="models" aria-selected="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></svg>
+      <span>Models</span>
+    </button>
+    <button class="tab rail-btn" role="tab" data-tab="getmore" aria-selected="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13v8h18v-8"/><path d="M12 3v10"/><path d="m8 9 4 4 4-4"/></svg>
+      <span>Get more</span>
+    </button>
+    <button class="tab rail-btn" role="tab" data-tab="chat" aria-selected="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M21 11.5a8.4 8.4 0 0 1-8.5 8.3H6l-3 2.2V11.5A8.4 8.4 0 0 1 11.5 3 8.4 8.4 0 0 1 21 11.5Z"/></svg>
+      <span>Chat</span>
+    </button>
+    <button class="tab rail-btn" role="tab" data-tab="monitor" aria-selected="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
+      <span>Monitor</span>
+    </button>
+    <button class="tab rail-btn" role="tab" data-tab="settings" aria-selected="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6h.09A1.65 1.65 0 0 0 10.6 3V3a2 2 0 1 1 4 0v.09A1.65 1.65 0 0 0 15 4.6a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9v.09A1.65 1.65 0 0 0 21 10.6h.09a2 2 0 1 1 0 4H21a1.65 1.65 0 0 0-1.6 1.4Z"/></svg>
+      <span>Settings</span>
+    </button>
+  </nav>
+  <div class="rail-bottom">
+    <button class="iconbtn" id="theme" title="Light / dark" aria-label="Light / dark">&#9681;</button>
+  </div>
+</aside>
+<header>
+  <div class="brand">
+    <div><h1>BoDsAiPaNeL</h1><span class="sub">local model control</span></div>
+  </div>
+  <span class="spacer"></span>
+  <span class="pill"><i class="dot" id="dot"></i><span id="pilltext">checking</span></span>
+</header>
+<main>
+
+  <section id="view-models">
+    <div class="card" id="crashbanner" hidden style="border-color:rgba(251,146,60,.5);margin-bottom:16px">
+      <div class="cardhead"><span>Engine stopped</span></div>
+      <div class="actions" style="margin-top:0">
+        <span class="status" id="crashinfo"></span>
+        <button class="btn primary" id="crash-restart" type="button">Restart</button>
+      </div>
+    </div>
+    <div class="grid">
+      <div class="card">
+        <div class="cardhead">
+          <span>Model <span id="modelcount" class="muted" style="font-weight:400;text-transform:none"></span></span>
+          <span class="presetbar">
+            <select id="preset-sel" title="Saved presets"></select>
+            <button class="btn" id="preset-apply" type="button">Apply</button>
+            <button class="btn" id="preset-save" type="button">Save current</button>
+            <button class="btn" id="preset-del" type="button">Delete</button>
+          </span>
+        </div>
+        <div class="models" id="models"></div>
+        <div class="cardhead" style="margin-top:20px"><span>Context window</span><span id="ctxmax"></span></div>
+        <div class="seg" id="ctx"></div>
+        <div class="est">
+          <div class="echip"><span>RAM est.</span><b id="est-ram">&ndash;</b></div>
+          <div class="echip"><span>VRAM est.</span><b id="est-vram">&ndash;</b></div>
+          <div class="echip"><span>Context</span><b id="est-ctx">&ndash;</b></div>
+          <span class="efit" id="est-fit" data-s="ok">&ndash;</span>
+        </div>
+        <p class="estnote">Estimates only - experts and KV stream, so real use moves a few GB.</p>
+        <div class="actions">
+          <button class="btn primary" id="start">Start model</button>
+          <button class="btn" id="stop">Stop</button>
+          <span class="status" id="status">Checking&hellip;</span>
+        </div>
+        <details id="advanced">
+          <summary>Advanced start options</summary>
+          <div class="advgrid">
+            <label class="fld">KV<select id="adv-kv"><option value="int8">int8</option><option value="q4_0">q4_0</option></select></label>
+            <label class="fld">MTP<select id="adv-mtp"><option value="off">off</option><option value="on">on</option></select></label>
+            <label class="fld">Vision<select id="adv-vision"><option value="off">off</option><option value="on">on</option></select></label>
+            <label class="fld">Parallel<select id="adv-parallel"><option value="1">1</option><option value="2">2</option><option value="4">4</option></select></label>
+            <label class="fld">Effort<select id="adv-effort"><option value="high">high</option><option value="off">off</option></select></label>
+            <label class="fld">Idle unload<select id="adv-idle"><option value="off">off</option><option value="1">1 min</option><option value="5">5 min</option><option value="15">15 min</option><option value="30">30 min</option></select></label>
+          </div>
+        </details>
+        <details id="logwrap" hidden><summary>Start log</summary><pre id="tail"></pre></details>
+      </div>
+
+      <div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>System RAM</span><span id="rampct"></span></div>
+          <div class="bar"><div id="rambar"></div></div>
+          <div class="kv" id="ramkv"></div>
+        </div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Graphics card</span><span id="gpuutil"></span></div>
+          <div class="bar"><div id="vrambar"></div></div>
+          <div class="kv" id="gpukv"></div>
+        </div>
+        <div class="card hint">
+          <p><b>Nothing runs until you press Start.</b> Stop unloads the model and frees the RAM.
+          The model API stays at <code>127.0.0.1:8080/v1</code>.</p>
+          <p>Helper: <code>127.0.0.1:8099</code></p>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="cardhead"><span>Benchmark</span><span id="bench-model" class="muted" style="text-transform:none;font-weight:400"></span></div>
+      <textarea id="bench-prompt" rows="3" spellcheck="false">Write a 12-line poem about the sea.</textarea>
+      <div class="actions" style="margin-top:12px">
+        <label class="fld" style="max-width:150px">Max tokens
+          <input id="bench-max" type="number" min="1" max="8192" value="128">
+        </label>
+        <button class="btn primary" id="bench-run" type="button">Run</button>
+        <span class="status" id="bench-status"></span>
+      </div>
+      <div id="bench-result" hidden>
+        <div class="est" style="margin-top:12px">
+          <div class="echip"><span>Tokens</span><b id="bench-tok">--</b></div>
+          <div class="echip"><span>Seconds</span><b id="bench-sec">--</b></div>
+          <div class="echip"><span>Speed</span><b id="bench-tps">--</b></div>
+          <div class="echip"><span>Prompt</span><b id="bench-ptok">--</b></div>
+        </div>
+        <pre id="bench-content"></pre>
+      </div>
+    </div>
+
+    <div class="grid" style="margin-top:16px">
+      <div class="card">
+        <div class="cardhead"><span>System</span><span id="disk-label"></span></div>
+        <div class="bar"><div id="diskbar"></div></div>
+        <div class="kv" id="diskkv"></div>
+        <div class="cardhead" style="margin-top:16px"><span>Trunk40 files</span><span id="trunkcount"></span></div>
+        <div id="trunks" class="hint"></div>
+      </div>
+      <div class="card">
+        <div class="cardhead"><span>OpenCode</span><span class="badge" id="oc-status" data-s="idle">checking</span></div>
+        <div class="kv" id="oc-kv"></div>
+        <p class="estnote" id="oc-missing"></p>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-getmore" hidden>
+    <div class="card" style="margin-bottom:16px">
+      <div class="cardhead" style="margin-bottom:10px">
+        <span style="font-size:20px;font-weight:700;letter-spacing:.2px;text-transform:none;color:var(--ink)">Get more models</span>
+        <span class="badge" id="cat-count" data-s="idle">loading</span>
+      </div>
+      <div class="est" id="cat-chips"></div>
+      <p class="estnote">Downloads land in G:\qwen\strata. Every install runs with --no-start: it never starts a model.</p>
+    </div>
+    <div class="grid">
+      <div class="models" id="cat-models"></div>
+      <div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Filters</span><span class="muted" id="cat-shown" style="text-transform:none;font-weight:400"></span></div>
+          <div class="seg" id="cat-families"></div>
+          <div class="seg" style="margin-top:12px">
+            <button id="cat-rec" type="button" aria-pressed="false">Recommended only</button>
+          </div>
+          <label class="fld" style="margin-top:14px">Search
+            <input id="cat-search" type="text" placeholder="family, build, tag" autocomplete="off">
+          </label>
+          <p class="estnote">Order: recommended first, then what fits, smallest download first.</p>
+        </div>
+        <div class="card" id="cat-progress" hidden style="margin-bottom:16px">
+          <div class="cardhead"><span>Install</span><span class="badge" id="cat-inst-badge" data-s="queued">running</span></div>
+          <div class="monstate" style="margin-bottom:4px"><b id="cat-inst-name">--</b></div>
+          <pre id="cat-inst-log"></pre>
+          <div class="actions" style="margin-top:10px">
+            <button class="btn" id="cat-inst-hide" type="button">Hide</button>
+            <span class="status" id="cat-inst-status"></span>
+          </div>
+        </div>
+        <div class="card hint">
+          <p><b>Nothing starts.</b> Installs download and prepare files only; Strata finds a model on its next start.</p>
+          <p>Use Copy install command to run the exact line yourself.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-chat" hidden>
+    <div class="card chatwrap">
+      <div class="chathead">
+        <span>Model</span><b id="chat-model">checking&hellip;</b>
+        <span class="spacer"></span>
+        <span class="muted" id="chat-speed"></span>
+      </div>
+      <div class="chatlog" id="chat-log"></div>
+      <div class="composer">
+        <textarea id="chat-input" rows="2" spellcheck="false" placeholder="Message the local model..."></textarea>
+        <div class="chatbar">
+          <button class="btn primary" id="chat-send" type="button">Send</button>
+          <button class="btn" id="chat-stop" type="button" hidden>Stop</button>
+          <button class="btn" id="chat-new" type="button">New chat</button>
+          <span class="status" id="chat-status"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-monitor" hidden>
+    <div class="card" id="monplaceholder"><div class="monmsg" id="monmsg">No model is running. Start one on the Models tab.</div></div>
+    <div id="monlive" hidden>
+      <div class="grid">
+        <div>
+          <div class="card" style="margin-bottom:16px">
+            <div class="cardhead"><span>Model state</span><span class="badge" id="m-state" data-s="idle">idle</span></div>
+            <div class="monstate"><b id="m-label">Waiting for a request</b><span class="muted" id="m-detail"></span></div>
+            <div class="bar"><div id="m-bar"></div></div>
+          </div>
+          <div class="card" style="margin-bottom:16px">
+            <div class="cardhead"><span>Speed</span><span id="m-speed-label" class="muted"></span></div>
+            <div class="big"><b id="m-speed">--</b><span>tok/s</span></div>
+            <div class="kv"><span>Prefill</span><b id="m-prefill">--</b><span>Per request</span><b id="m-req">--</b></div>
+            <svg class="spark" viewBox="0 0 260 46" preserveAspectRatio="none" aria-hidden="true"><polyline id="m-spark" points=""/></svg>
+          </div>
+          <div class="card">
+            <div class="cardhead"><span>Recent requests</span><span id="m-count"></span></div>
+            <div class="tablewrap"><table class="tbl">
+              <thead><tr><th>Time</th><th>Status</th><th class="n">Prompt</th><th class="n">Out</th><th class="n">Prefill</th><th class="n">Decode</th><th class="n">Dur</th></tr></thead>
+              <tbody id="m-rows"><tr><td colspan="7" class="muted">No requests yet</td></tr></tbody>
+            </table></div>
+          </div>
+        </div>
+        <div>
+          <div class="card" style="margin-bottom:16px"><div class="cardhead"><span>Model</span></div><div class="kv" id="m-model"></div></div>
+          <div class="card" style="margin-bottom:16px"><div class="cardhead"><span>GPU</span><span id="m-gpuutil"></span></div><div class="bar"><div id="m-vram"></div></div><div class="kv" id="m-gpu"></div></div>
+          <div class="card" style="margin-bottom:16px"><div class="cardhead"><span>RAM</span></div><div class="bar"><div id="m-ram"></div></div><div class="kv" id="m-ramkv"></div></div>
+          <div class="card">
+            <div class="cardhead"><span>Memory</span></div>
+            <div class="actions" style="margin-top:0">
+              <button class="btn" id="m-unload">Unload (free RAM)</button>
+              <button class="btn" id="m-load">Load</button>
+            </div>
+            <p class="monmsg" style="margin:10px 0 0"><a id="m-open" href="http://127.0.0.1:8080/#monitor" target="_blank" rel="noopener">Open the full Strata UI</a></p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-settings" hidden>
+    <div class="card" style="margin-bottom:16px">
+      <div class="cardhead" style="margin-bottom:8px">
+        <span style="font-size:20px;font-weight:700;letter-spacing:.2px;text-transform:none;color:var(--ink)">Program settings</span>
+        <span class="badge" id="set-badge" data-s="idle">loading</span>
+      </div>
+      <p class="hint" id="set-status" style="margin:0">Loading&hellip;</p>
+    </div>
+    <div class="grid">
+      <div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Appearance</span></div>
+          <div class="advgrid" style="margin-top:0">
+            <label class="fld">Theme
+              <select id="set-theme"><option value="dark">Dark</option><option value="light">Light</option></select>
+            </label>
+          </div>
+          <p class="estnote">Applies immediately and is saved for this browser and the panel.</p>
+        </div>
+
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Launch defaults</span><span class="badge" id="set-saved" data-s="idle">loaded</span></div>
+          <div class="advgrid" style="margin-top:0">
+            <label class="fld">Model<select id="set-model"></select></label>
+            <label class="fld">Context<select id="set-context"></select></label>
+            <label class="fld">KV<select id="set-kv"><option value="int8">int8</option><option value="q4_0">q4_0</option></select></label>
+            <label class="fld">MTP<select id="set-mtp"><option value="off">off</option><option value="on">on</option></select></label>
+            <label class="fld">Vision<select id="set-vision"><option value="off">off</option><option value="on">on</option></select></label>
+            <label class="fld">Parallel<select id="set-parallel"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select></label>
+            <label class="fld">Effort<select id="set-effort"><option value="high">high</option><option value="off">off</option></select></label>
+            <label class="fld">Idle unload<select id="set-idle"><option value="off">off</option><option value="60">1 min</option><option value="300">5 min</option><option value="900">15 min</option><option value="1800">30 min</option></select></label>
+          </div>
+          <p class="estnote">Used when a start request does not name them.</p>
+          <div class="actions">
+            <button class="btn primary" id="set-save" type="button">Save defaults</button>
+            <span class="status" id="set-save-status"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="cardhead"><span>Folders</span></div>
+          <div class="trow">
+            <span class="tname"><b>Models</b><br><span class="muted" style="font-size:11.5px">G:\qwen\models</span></span>
+            <button class="btn" type="button" data-folder="models">Open</button>
+          </div>
+          <div class="trow">
+            <span class="tname"><b>Data</b><br><span class="muted" style="font-size:11.5px">G:\qwen\strata</span></span>
+            <button class="btn" type="button" data-folder="data">Open</button>
+          </div>
+          <div class="trow">
+            <span class="tname"><b>Panel</b><br><span class="muted" style="font-size:11.5px">G:\qwen\panel</span></span>
+            <button class="btn" type="button" data-folder="panel">Open</button>
+          </div>
+          <div class="trow">
+            <span class="tname"><b>Logs</b><br><span class="muted" style="font-size:11.5px">G:\qwen\logs</span></span>
+            <button class="btn" type="button" data-folder="logs">Open</button>
+          </div>
+          <p class="estnote" id="set-folder-status" style="margin:8px 0 0"></p>
+        </div>
+      </div>
+      <div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Startup with Windows</span><span class="badge" id="auto-badge" data-s="idle">checking</span></div>
+          <button class="btn" id="auto-toggle" type="button" aria-pressed="false" disabled>Checking</button>
+          <p class="estnote" id="auto-note">Starts the helper only, not the browser.</p>
+        </div>
+
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>OpenCode</span><span class="badge" id="set-oc-status" data-s="idle">checking</span></div>
+          <div class="kv" id="set-oc-kv"></div>
+          <p class="estnote" id="set-oc-missing"></p>
+          <div class="actions"><button class="btn" id="set-oc-check" type="button">Check again</button></div>
+        </div>
+
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>About</span><span class="muted" id="set-ver" style="text-transform:none;font-weight:400"></span></div>
+          <div class="kv" id="set-about"></div>
+        </div>
+
+        <div class="card">
+          <div class="cardhead"><span>Maintenance</span></div>
+          <div class="actions" style="margin-top:0">
+            <button class="btn" id="set-clear" type="button">Clear chat history</button>
+            <span class="status" id="set-clear-status"></span>
+          </div>
+          <p class="estnote">Removes the saved chat transcript from this browser.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let models = [], sel = null, ctxSel = 262144, currentTab = "models", sparkData = [];
+  const kb = (v) => (v >= 1048576 ? "1M" : Math.round(v / 1024) + "K");
+
+  function setTab(name) {
+    currentTab = name;
+    const titles = { models: "Models", chat: "Chat", monitor: "Monitor", settings: "Settings", getmore: "Get more" };
+    document.title = "BoDsAiPaNeL - " + (titles[name] || name);
+    for (const b of document.querySelectorAll(".tab")) b.setAttribute("aria-selected", String(b.dataset.tab === name));
+    $("view-models").hidden = name !== "models";
+    $("view-chat").hidden = name !== "chat";
+    $("view-monitor").hidden = name !== "monitor";
+    $("view-settings").hidden = name !== "settings";
+    $("view-getmore").hidden = name !== "getmore";
+    if (name === "monitor") pollMonitor();
+    if (name === "models") refresh();
+    if (name === "settings") loadSettingsPage();
+    if (name === "getmore") loadCatalog();
+    if (name === "chat") {
+      refresh(); scrollChat();
+      try { $("chat-input").focus(); } catch (e) {}
+    }
+  }
+  document.querySelectorAll(".tab").forEach((b) => (b.onclick = () => setTab(b.dataset.tab)));
+
+  async function api(path, opts) {
+    const r = await fetch(path, Object.assign({ cache: "no-store" }, opts || {}));
+    let data = null;
+    try { data = await r.json(); } catch (e) {}
+    if (!r.ok) throw new Error((data && data.error) || ("HTTP " + r.status));
+    return data;
+  }
+
+  function selected() { return models.find((m) => m.key === sel) || models[0]; }
+
+  function drawContexts(want) {
+    const m = selected();
+    const list = (m && m.contexts) || [65536, 131072, 262144];
+    const box = $("ctx"); box.innerHTML = "";
+    if (!list.includes(want)) want = list.includes(262144) ? 262144 : list[list.length - 1];
+    ctxSel = want;
+    for (const v of list) {
+      const b = document.createElement("button");
+      b.type = "button"; b.textContent = kb(v); b.dataset.v = v;
+      b.title = v === list[list.length - 1] ? "model maximum" : "";
+      b.setAttribute("aria-pressed", String(v === ctxSel));
+      b.onclick = () => { ctxSel = v; drawContexts(v); computeEst(); };
+      box.appendChild(b);
+    }
+    $("ctxmax").textContent = "max " + kb(list[list.length - 1]);
+    computeEst();
+    restoreBench();
+  }
+
+  function drawModels() {
+    const box = $("models"); box.innerHTML = "";
+    $("modelcount").textContent = models.length ? models.length + " available" : "";
+    for (const m of models) {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "mcard" + (m.key === sel ? " sel" : ""); b.dataset.key = m.key;
+      b.innerHTML = '<span class="radio"></span><span class="mbody"><span class="mname"></span><span class="mmeta"></span></span>';
+      b.querySelector(".mname").textContent = m.name;
+      b.querySelector(".mmeta").textContent = m.meta + " - max " + kb(m.max_context || Math.max.apply(null, m.contexts || [0])) + (m.ready ? "" : " - downloads on first start");
+      b.onclick = () => { sel = m.key; try { localStorage.setItem("bodsaipanel.model", sel); } catch (e) {} drawModels(); drawContexts(ctxSel); };
+      box.appendChild(b);
+    }
+  }
+
+  let sysTotals = { ram: 93.4, vram: 15.9 };
+  function computeEst() {
+    const m = selected(); if (!m) return;
+    const e = m.est || {};
+    const kv = (e.kv_kb_per_token || 10) * 1024 * ctxSel / 1e9;
+    const ram = (e.ram_base_gb || 0) + kv;
+    const vram = (e.vram_base_gb || 0) + (ctxSel >= 524288 ? 0.4 : 0.2);
+    $("est-ram").textContent = "~" + ram.toFixed(1) + " GB";
+    $("est-vram").textContent = "~" + Math.min(vram, sysTotals.vram).toFixed(1) + " GB";
+    $("est-ctx").textContent = kb(ctxSel);
+    const fit = $("est-fit");
+    if (ram <= sysTotals.ram - 4 && vram <= sysTotals.vram - 0.5) {
+      fit.textContent = "fits"; fit.dataset.s = "ok";
+    } else if (ram <= sysTotals.ram && vram <= sysTotals.vram + 1.5) {
+      fit.textContent = "tight"; fit.dataset.s = "tight";
+    } else {
+      fit.textContent = "over"; fit.dataset.s = "over";
+    }
+  }
+
+  async function loadModels() {
+    try {
+      const data = await api("/api/models");
+      models = data.models;
+      let saved = null;
+      try { saved = localStorage.getItem("bodsaipanel.model"); } catch (e) {}
+      sel = (saved && models.some((m) => m.key === saved)) ? saved : (models[0] && models[0].key);
+      drawModels(); drawContexts(ctxSel);
+    } catch (e) {
+      $("status").textContent = "Helper is not running - start it with start-panel.bat";
+    }
+  }
+
+  function escH(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+  function fmtN(v, d) { if (v == null || isNaN(v)) return "--"; const n = Number(v); return n.toLocaleString(undefined, { maximumFractionDigits: d == null ? 0 : d, minimumFractionDigits: d == null ? 0 : d }); }
+  function fmtGB(v) { return v == null ? "--" : (v / 1073741824).toFixed(1) + " GB"; }
+  function showMonOff(msg) {
+    $("monplaceholder").hidden = false;
+    $("monlive").hidden = true;
+    $("monmsg").textContent = msg || "No model is running. Start one on the Models tab.";
+  }
+  async function pollMonitor() {
+    if (currentTab !== "monitor") return;
+    let m;
+    try { m = await api("/api/engine/metrics"); }
+    catch (e) {
+      const msg = String(e.message || "");
+      showMonOff(msg.indexOf("engine-not-running") >= 0 || msg.indexOf("HTTP 503") === 0
+        ? "No model is running. Start one on the Models tab."
+        : "Engine error: " + msg);
+      return;
+    }
+    $("monplaceholder").hidden = true;
+    $("monlive").hidden = false;
+    renderMetrics(m);
+  }
+  function kvRows(el, rows) {
+    el.innerHTML = rows.map(([k, v]) => "<span>" + escH(k) + "</span><b>" + escH(v) + "</b>").join("");
+  }
+  function renderMetrics(m) {
+    const live = m.live || {}, hw = m.hardware || {}, eng = m.engine || {}, reqs = m.requests || [], totals = m.totals || {};
+    const state = live.state || "idle";
+    const badge = $("m-state"); badge.textContent = state; badge.dataset.s = state;
+    let label = "Waiting for a request", detail = "", pct = 0;
+    if (state === "reading") {
+      label = "Reading prompt";
+      if (live.prompt_total) { pct = 100 * (live.prompt_read || 0) / live.prompt_total; detail = fmtN(live.prompt_read) + " / " + fmtN(live.prompt_total) + " tokens"; }
+      else detail = fmtN(live.prompt_tokens) + " tokens";
+    } else if (state === "generating") {
+      label = "Generating";
+      pct = live.max_tokens ? Math.min(100, 100 * (live.generated || 0) / live.max_tokens) : 0;
+      detail = fmtN(live.generated) + " tokens at " + fmtN(live.tok_s, 1) + " tok/s";
+    } else if (state === "unloaded") {
+      label = "Unloaded"; detail = "Press Load to bring the model back.";
+    } else {
+      const last = reqs[0];
+      if (last) detail = "Last: " + fmtN(last.output_tokens) + " tokens" + (last.decode_tok_s ? " at " + fmtN(last.decode_tok_s, 1) + " tok/s" : "");
+    }
+    $("m-label").textContent = label; $("m-detail").textContent = detail; $("m-bar").style.width = pct + "%";
+
+    const speed = state === "generating" ? live.tok_s
+      : (totals.decode_ms > 0 && totals.output_tokens > 0 ? totals.output_tokens / (totals.decode_ms / 1000) : (reqs[0] && reqs[0].decode_tok_s));
+    $("m-speed").textContent = speed == null ? "--" : fmtN(speed, 1);
+    $("m-speed-label").textContent = state === "generating" ? "decode now" : "run average";
+    const readTok = totals.prompt_tokens ? (totals.prompt_tokens - (totals.reused || 0)) : 0;
+    const avgPre = totals.prompt_ms > 0 && readTok > 0 ? readTok / (totals.prompt_ms / 1000) : null;
+    const pre = state !== "idle" && live.prefill_tok_s_mean != null ? live.prefill_tok_s_mean : avgPre;
+    $("m-prefill").textContent = pre == null ? "--" : fmtN(pre, 0) + " t/s";
+    $("m-req").textContent = totals.requests ? fmtN(totals.prompt_tokens / totals.requests) + " in / " + fmtN(totals.output_tokens / totals.requests, 1) + " out" : "--";
+    if (speed != null && state === "generating") { sparkData.push(speed); if (sparkData.length > 60) sparkData.shift(); }
+    const mx = Math.max.apply(null, sparkData.concat([1]));
+    $("m-spark").setAttribute("points", sparkData.map((v, i) => ((sparkData.length < 2 ? 0 : i / (sparkData.length - 1) * 260) + "," + (46 - (v / mx) * 40))).join(" "));
+
+    kvRows($("m-model"), [["Model", eng.model || "--"], ["Max context", eng.max_context ? fmtN(eng.max_context) : "--"],
+                          ["Parallel", live.parallel || 1], ["Expert slots", eng.expert_slots ? fmtN(eng.expert_slots) : "--"],
+                          ["Cache", eng.expert_cache_mib ? fmtN(eng.expert_cache_mib / 1024, 1) + " GB" : "--"]]);
+
+    const vu = hw.gpu_mem_used, vt = hw.gpu_mem_total;
+    $("m-gpuutil").textContent = hw.gpu_util == null ? "" : hw.gpu_util + "% util";
+    $("m-vram").style.width = (vu != null && vt) ? Math.round(100 * vu / vt) + "%" : "0%";
+    kvRows($("m-gpu"), [["GPU", (m.hardware_static && m.hardware_static.gpu_name) || hw.gpu_name || "GPU"],
+                        ["VRAM", vu != null && vt ? fmtN(vu / 1073741824, 1) + " / " + fmtN(vt / 1073741824, 1) + " GB" : "--"],
+                        ["Temp", hw.gpu_temp == null ? "--" : fmtN(hw.gpu_temp) + " C"],
+                        ["Power", hw.gpu_power == null ? "--" : fmtN(hw.gpu_power) + " W"]]);
+
+    const ru = hw.ram_used, rt = hw.ram_total;
+    $("m-ram").style.width = (ru != null && rt) ? Math.round(100 * ru / rt) + "%" : "0%";
+    kvRows($("m-ramkv"), [["Used", ru != null && rt ? fmtGB(ru) + " / " + fmtGB(rt) : "--"]]);
+
+    const rows = reqs.slice(0, 8);
+    $("m-count").textContent = totals.requests ? fmtN(totals.requests) + " total" : "";
+    if (!rows.length) {
+      $("m-rows").innerHTML = '<tr><td colspan="7" class="muted">No requests yet</td></tr>';
+    } else {
+      $("m-rows").innerHTML = rows.map((r) => {
+        const t = new Date((r.time || 0) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
+        const pr = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
+        return "<tr><td>" + escH(t) + "</td><td>" + escH(r.finish || "") + "</td><td class=\"n\">" + fmtN(r.prompt_tokens) + "</td><td class=\"n\">" + fmtN(r.output_tokens) + "</td><td class=\"n\">" + fmtN(pr) + "</td><td class=\"n\">" + fmtN(r.decode_tok_s, 1) + "</td><td class=\"n\">" + fmtN(r.duration_s, 1) + "s</td></tr>";
+      }).join("");
+    }
+  }
+
+  const CHAT_KEY = "bodsaipanel.chat";
+  let chat = [], chatAbort = null, chatStreaming = false;
+
+  function saveChat() { try { localStorage.setItem(CHAT_KEY, JSON.stringify(chat)); } catch (e) {} }
+  function loadChat() {
+    try {
+      const a = JSON.parse(localStorage.getItem(CHAT_KEY) || "[]");
+      chat = Array.isArray(a) ? a.filter((m) => m && (m.role === "user" || m.role === "assistant"))
+        .map((m) => ({ role: m.role, content: String(m.content || ""), reasoning: String(m.reasoning || "") })) : [];
+    } catch (e) { chat = []; }
+  }
+  function scrollChat() { const log = $("chat-log"); log.scrollTop = log.scrollHeight; }
+  function setChatModel(st) {
+    const el = $("chat-model"); if (!el) return;
+    if (st && st.serving) {
+      const m = models.find((x) => x.api === st.model_id);
+      el.textContent = m ? m.name : (st.model_id || "model");
+    } else {
+      el.textContent = "No model running - start one on the Models tab";
+    }
+  }
+  function bubbleEl(role, text, idx) {
+    const d = document.createElement("div");
+    d.className = "msg " + role; d.dataset.idx = String(idx);
+    const r = document.createElement("span"); r.className = "role";
+    r.textContent = role === "user" ? "You" : "Assistant";
+    const b = document.createElement("span"); b.className = "msgbody"; b.textContent = text || "";
+    d.appendChild(r); d.appendChild(b);
+    return d;
+  }
+  function thinkEl(text, idx) {
+    const d = document.createElement("div");
+    d.className = "think"; d.dataset.idx = String(idx);
+    const r = document.createElement("span"); r.className = "role"; r.textContent = "Thinking";
+    const b = document.createElement("span"); b.className = "thinkbody"; b.textContent = text || "";
+    d.appendChild(r); d.appendChild(b);
+    return d;
+  }
+  function renderChat() {
+    const log = $("chat-log"); log.innerHTML = "";
+    if (!chat.length) {
+      const e = document.createElement("div"); e.className = "chatempty";
+      e.textContent = "Ask anything. It runs on this PC."; log.appendChild(e); return;
+    }
+    chat.forEach((m, idx) => {
+      if (m.role === "user") { log.appendChild(bubbleEl("user", m.content, idx)); return; }
+      if (m.reasoning) log.appendChild(thinkEl(m.reasoning, idx));
+      log.appendChild(bubbleEl("assistant", m.content, idx));
+    });
+    scrollChat();
+  }
+  function updateChatSpeed(t0, tok, usage) {
+    const secs = (performance.now() - t0) / 1000;
+    if (secs <= 0.15) return;
+    const used = usage != null ? usage : tok;
+    $("chat-speed").textContent = used > 0 ? "~" + fmtN(used / secs, 1) + " tok/s" : "";
+  }
+  async function sendChat() {
+    if (chatStreaming) return;
+    const ta = $("chat-input"); const text = (ta.value || "").trim();
+    if (!text) return;
+    ta.value = "";
+    chat.push({ role: "user", content: text, reasoning: "" });
+    chat.push({ role: "assistant", content: "", reasoning: "" });
+    const ai = chat.length - 1;
+    renderChat(); saveChat();
+    const log = $("chat-log");
+    const bubble = log.querySelector('.msg.assistant[data-idx="' + ai + '"]');
+    const body = bubble ? bubble.querySelector(".msgbody") : null;
+    let thinkNode = null, thinkBody = null;
+    chatStreaming = true;
+    $("chat-send").disabled = true; $("chat-stop").hidden = false;
+    $("chat-status").textContent = ""; $("chat-speed").textContent = "";
+    const ac = new AbortController(); chatAbort = ac;
+    const t0 = performance.now();
+    let tok = 0, usage = null, aborted = false, engineDown = false, errOther = "";
+    const payload = { messages: chat.slice(0, ai).map((m) => ({ role: m.role, content: m.content })), max_tokens: 2048 };
+    try {
+      const r = await fetch("/api/chat", { method: "POST", signal: ac.signal,
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      if (!r.ok) {
+        if (r.status === 503) engineDown = true;
+        let em = ""; try { const d = await r.json(); em = (d && d.error) || ""; } catch (e) {}
+        if (em.indexOf("engine-not-running") >= 0) engineDown = true;
+        throw new Error("engine HTTP " + r.status);
+      }
+      const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
+      outer:
+      while (true) {
+        const rd = await reader.read();
+        if (rd.done) break;
+        buf += dec.decode(rd.value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).replace(/\r$/, ""); buf = buf.slice(nl + 1);
+          if (line.indexOf("data:") !== 0) continue;
+          const data = line.slice(5).trim();
+          if (data === "[DONE]") break outer;
+          let j; try { j = JSON.parse(data); } catch (e) { continue; }
+          if (j.usage && j.usage.completion_tokens != null) usage = j.usage.completion_tokens;
+          const delta = ((j.choices || [{}])[0] || {}).delta || {};
+          if (delta.reasoning_content) {
+            chat[ai].reasoning += delta.reasoning_content; tok++;
+            if (!thinkNode) { thinkNode = thinkEl("", ai); log.insertBefore(thinkNode, bubble); thinkBody = thinkNode.querySelector(".thinkbody"); }
+            if (thinkBody) thinkBody.textContent = chat[ai].reasoning;
+          }
+          if (typeof delta.content === "string" && delta.content) {
+            chat[ai].content += delta.content; tok++;
+            if (body) body.textContent = chat[ai].content;
+          }
+          if (delta.reasoning_content || delta.content) { scrollChat(); updateChatSpeed(t0, tok, usage); }
+        }
+      }
+    } catch (e) {
+      if (ac.signal.aborted) aborted = true;
+      else if (engineDown) { /* flagged */ }
+      else { const s = String(e.message || ""); if (s.indexOf("503") >= 0) engineDown = true; else errOther = s || "request failed"; }
+    } finally {
+      const cur = chat[ai];
+      const had = cur && (cur.content || cur.reasoning);
+      if ((aborted || engineDown || errOther) && cur && !had) { chat.pop(); renderChat(); }
+      if (aborted && chat.length) { $("chat-status").textContent = "stopped"; }
+      else if (engineDown) { $("chat-status").textContent = "No model is running - start one on the Models tab."; $("chat-speed").textContent = ""; }
+      else if (errOther) { $("chat-status").textContent = "Error: " + errOther; $("chat-speed").textContent = ""; }
+      else if (usage != null || tok > 0) { updateChatSpeed(t0, tok, usage); }
+      chatStreaming = false; chatAbort = null;
+      $("chat-send").disabled = false; $("chat-stop").hidden = true;
+      saveChat();
+    }
+  }
+  $("chat-send").onclick = sendChat;
+  $("chat-stop").onclick = () => { if (chatAbort) chatAbort.abort(); };
+  $("chat-new").onclick = () => {
+    if (chatStreaming && chatAbort) chatAbort.abort();
+    chat = []; saveChat(); renderChat();
+    $("chat-status").textContent = ""; $("chat-speed").textContent = ""; $("chat-input").value = "";
+  };
+  $("chat-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
+  });
+  loadChat(); renderChat();
+
+  function markRunning(key) {
+    for (const b of document.querySelectorAll(".mcard")) {
+      const on = b.dataset.key === key;
+      b.classList.toggle("sel", on || b.dataset.key === sel);
+      const tag = b.querySelector(".mtag");
+      if (on && !tag) {
+        const t = document.createElement("span"); t.className = "mtag"; t.textContent = "running"; b.appendChild(t);
+      } else if (!on && tag) tag.remove();
+    }
+  }
+
+  const ADV_KEY = "bodsaipanel.adv";
+  const ADV_DEFAULTS = { kv: "int8", mtp: "off", vision: "off", parallel: "1", effort: "high", idle: "off" };
+  let adv = Object.assign({}, ADV_DEFAULTS), lastCrash = null, presets = {};
+
+  function loadAdv() {
+    try {
+      const s = JSON.parse(localStorage.getItem(ADV_KEY) || "{}");
+      for (const k in ADV_DEFAULTS) if (s[k] != null && String(s[k]) !== "") adv[k] = String(s[k]);
+    } catch (e) {}
+    applyAdv();
+  }
+  function applyAdv() { for (const k in ADV_DEFAULTS) { const el = $("adv-" + k); if (el) el.value = adv[k]; } }
+  function bindAdv() {
+    for (const k in ADV_DEFAULTS) {
+      const el = $("adv-" + k); if (!el) continue;
+      if (!Array.prototype.some.call(el.options, (o) => o.value === adv[k])) adv[k] = ADV_DEFAULTS[k];
+      el.value = adv[k];
+      el.onchange = () => { adv[k] = el.value; try { localStorage.setItem(ADV_KEY, JSON.stringify(adv)); } catch (e) {} };
+    }
+  }
+
+  const BENCH_KEY = "bodsaipanel.bench";
+  function benchStore() { try { return JSON.parse(localStorage.getItem(BENCH_KEY) || "{}"); } catch (e) { return {}; } }
+  function benchIdent() { const m = selected(); return (m ? m.key : "") + "@" + ctxSel; }
+  function renderBench(r) {
+    const box = $("bench-result");
+    if (!r) { box.hidden = true; return; }
+    box.hidden = false;
+    $("bench-tok").textContent = fmtN(r.completion_tokens);
+    $("bench-sec").textContent = fmtN(r.seconds, 2) + " s";
+    $("bench-tps").textContent = fmtN(r.tok_per_s, 1) + " tok/s";
+    $("bench-ptok").textContent = fmtN(r.prompt_tokens);
+    $("bench-content").textContent = r.content || "";
+    $("bench-model").textContent = r.model_id || "";
+  }
+  function restoreBench() { renderBench(benchStore()[benchIdent()] || null); }
+  async function runBench() {
+    const prompt = $("bench-prompt").value || "";
+    const mt = Math.max(1, Math.min(8192, parseInt($("bench-max").value, 10) || 128));
+    const b = $("bench-run"); b.disabled = true;
+    $("bench-status").textContent = "Running " + (selected() ? selected().name : "") + " ...";
+    try {
+      const r = await api("/api/bench", { method: "POST", headers: { "Content-Type": "application/json" },
+                                          body: JSON.stringify({ prompt: prompt, max_tokens: mt }) });
+      r.model_id = selected() ? selected().api : "";
+      const all = benchStore(); all[benchIdent()] = r;
+      try { localStorage.setItem(BENCH_KEY, JSON.stringify(all)); } catch (e) {}
+      $("bench-status").textContent = "";
+      renderBench(r);
+    } catch (e) {
+      const msg = String(e.message || "");
+      $("bench-status").textContent = msg.indexOf("engine-not-running") >= 0
+        ? "No model is running - start one on the Models tab, then run the benchmark."
+        : "Bench failed: " + msg;
+    }
+    b.disabled = false;
+  }
+
+  async function loadPresets() {
+    try { const d = await api("/api/presets"); presets = d.presets || {}; } catch (e) { presets = {}; }
+    drawPresets();
+  }
+  function drawPresets() {
+    const s = $("preset-sel"); const cur = s.value; s.innerHTML = "";
+    const o0 = document.createElement("option"); o0.value = ""; o0.textContent = "Presets"; s.appendChild(o0);
+    Object.keys(presets).sort().forEach((n) => {
+      const o = document.createElement("option"); o.value = n; o.textContent = n; s.appendChild(o);
+    });
+    if (cur && presets[cur]) s.value = cur;
+  }
+  function applyPreset() {
+    const name = $("preset-sel").value; const p = presets[name];
+    if (!p) return;
+    if (p.model && models.some((m) => m.key === p.model)) sel = p.model;
+    for (const k in ADV_DEFAULTS) if (p[k] != null && String(p[k]) !== "") adv[k] = String(p[k]);
+    applyAdv(); try { localStorage.setItem(ADV_KEY, JSON.stringify(adv)); } catch (e) {}
+    try { localStorage.setItem("bodsaipanel.model", sel); } catch (e) {}
+    drawModels();
+    drawContexts(p.context != null ? Number(p.context) : ctxSel);
+  }
+  async function savePreset() {
+    const name = (prompt("Preset name") || "").trim(); if (!name) return;
+    const m = selected(); if (!m) return;
+    const payload = Object.assign({ name: name, model: m.key, context: ctxSel }, adv);
+    try {
+      await api("/api/presets", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      await loadPresets(); $("preset-sel").value = name;
+    } catch (e) { $("status").textContent = "Save failed: " + e.message; }
+  }
+  async function deletePreset() {
+    const name = $("preset-sel").value; if (!name) return;
+    if (!confirm("Delete preset \"" + name + "\"?")) return;
+    try {
+      await api("/api/presets/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: name }) });
+      await loadPresets();
+    } catch (e) { $("status").textContent = "Delete failed: " + e.message; }
+  }
+
+  function renderTrunks(list) {
+    const box = $("trunks");
+    list = list || [];
+    $("trunkcount").textContent = list.length ? list.length + " file" + (list.length > 1 ? "s" : "") : "";
+    if (!list.length) { box.innerHTML = '<span class="muted">No trunk40*.gguf files found.</span>'; return; }
+    box.innerHTML = "";
+    list.forEach((t) => {
+      const row = document.createElement("div"); row.className = "trow";
+      const nm = document.createElement("span"); nm.className = "tname"; nm.textContent = t.sub + " / " + t.name;
+      const sz = document.createElement("span"); sz.className = "tsize"; sz.textContent = fmtGB(t.size);
+      const b = document.createElement("button"); b.className = "btn"; b.type = "button"; b.textContent = "Delete";
+      b.onclick = async () => {
+        if (!confirm("Delete " + t.name + " (" + fmtGB(t.size) + ")?\n\nThis cannot be undone.")) return;
+        b.disabled = true;
+        try {
+          const r = await api("/api/free-trunk", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: t.name }) });
+          b.textContent = "Freed " + fmtN(r.freed_gb, 2) + " GB"; setTimeout(refresh, 600);
+        } catch (e) { b.textContent = "Failed"; b.disabled = false; }
+      };
+      row.appendChild(nm); row.appendChild(sz); row.appendChild(b); box.appendChild(row);
+    });
+  }
+
+  async function loadOpencode() {
+    const badge = $("oc-status");
+    try {
+      const d = await api("/api/opencode");
+      const good = d.ok && d.provider_found && (!d.missing || !d.missing.length);
+      badge.dataset.s = good ? "ok" : (d.ok ? "warn" : "bad");
+      badge.textContent = good ? "configured" : (d.ok ? "needs setup" : "unreadable");
+      kvRows($("oc-kv"), [["Config", d.ok ? "read" : "missing"], ["Provider", d.provider_found ? "strata" : "absent"],
+                          ["Models", (d.models || []).length + " listed"]]);
+      const miss = d.missing || [];
+      $("oc-missing").textContent = miss.length ? ("Missing: " + miss.join(", ")) : "All expected models present.";
+      $("oc-missing").style.color = miss.length ? "var(--warn)" : "var(--muted)";
+    } catch (e) {
+      badge.dataset.s = "bad"; badge.textContent = "helper error";
+      $("oc-missing").textContent = "Could not read /api/opencode: " + e.message;
+      $("oc-missing").style.color = "var(--warn)";
+    }
+  }
+
+  async function refresh() {
+    try {
+      const st = await api("/api/state");
+      setChatModel(st);
+      if (!st.serving && !st.starting) {
+        if (currentTab === "monitor") showMonOff();
+      } else if (st.serving && currentTab === "monitor") {
+        pollMonitor();
+      }
+      const dot = $("dot");
+      if (st.serving) {
+        dot.className = "dot on"; $("pilltext").textContent = "online";
+        $("status").innerHTML = "Serving <b>" + st.model_id + "</b> - " + (st.context || 0).toLocaleString() + " tokens";
+        $("logwrap").hidden = true;
+        markRunning(st.model_key);
+        $("start").textContent = "Switch model";
+      } else if (st.starting) {
+        dot.className = "dot busy"; $("pilltext").textContent = "starting";
+        $("status").textContent = "Starting " + (st.model_key || "") + " - loading (first start of a size also prepares it)...";
+        $("logwrap").hidden = false; $("tail").textContent = (st.log_tail || "").slice(-1600);
+        $("start").textContent = "Starting...";
+      } else {
+        dot.className = "dot"; $("pilltext").textContent = "idle";
+        $("status").textContent = "No model running. Pick one and press Start.";
+        $("logwrap").hidden = !(st.last_rc && st.last_rc !== 0);
+        if (!$("logwrap").hidden) $("tail").textContent = "Last start exited with code " + st.last_rc + ". See G:\\qwen\\logs\\panel-launch.log";
+        markRunning(null);
+        $("start").textContent = "Start model";
+      }
+      $("start").disabled = !!st.starting;
+      $("stop").disabled = !!st.starting;
+
+      if (st.crashed && st.last && st.last.model_key) {
+        const lm = models.find((x) => x.key === st.last.model_key);
+        const nm = lm ? lm.name : st.last.model_key;
+        $("crashbanner").hidden = false;
+        $("crashinfo").textContent = "Was serving " + (st.last.api || nm) + " at " + kb(st.last.context || 0) +
+          ". The engine is unreachable - nothing is starting.";
+        $("crash-restart").textContent = "Restart " + nm + " @ " + kb(st.last.context || 0);
+        lastCrash = st.last;
+      } else {
+        $("crashbanner").hidden = true; lastCrash = null;
+      }
+
+      const sys = await api("/api/sys");
+      if (sys.ram_total_gb) {
+        sysTotals.ram = sys.ram_total_gb;
+        if (sys.vram_total_mb) sysTotals.vram = sys.vram_total_mb / 1024;
+        $("rampct").textContent = sys.ram_pct + "% used";
+        $("rambar").style.width = sys.ram_pct + "%";
+        $("ramkv").innerHTML = "<span>Free</span><b>" + sys.ram_free_gb + " GB</b><span>Total</span><b>" + sys.ram_total_gb + " GB</b>";
+      }
+      if (sys.vram_total_mb) {
+        const pct = Math.round(100 * sys.vram_used_mb / sys.vram_total_mb);
+        $("gpuutil").textContent = sys.gpu_util + "% util";
+        $("vrambar").style.width = pct + "%";
+        $("gpukv").innerHTML = "<span>VRAM used</span><b>" + sys.vram_used_mb + " / " + sys.vram_total_mb + " MB</b><span>GPU load</span><b>" + sys.gpu_util + "%</b>";
+      }
+      if (sys.free_gb != null) {
+        $("disk-label").textContent = sys.free_gb + " GB free";
+        $("diskbar").style.width = (sys.pct || 0) + "%";
+        $("diskkv").innerHTML = "<span>Free</span><b>" + sys.free_gb + " GB</b><span>Used</span><b>" +
+          (sys.used_gb || 0) + " GB</b><span>Total</span><b>" + (sys.total_gb || 0) + " GB</b>";
+      }
+      renderTrunks(sys.trunks);
+      computeEst();
+    } catch (e) {
+      $("dot").className = "dot"; $("pilltext").textContent = "helper down";
+      $("status").textContent = "Helper is not running - start it with start-panel.bat";
+    }
+  }
+
+  $("start").onclick = async () => {
+    const m = selected(); if (!m) return;
+    $("status").textContent = "Starting " + m.name + " at " + kb(ctxSel) + "...";
+    try {
+      await api("/api/start", { method: "POST", headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify(Object.assign({ model: m.key, context: ctxSel }, adv)) });
+    } catch (e) { $("status").textContent = "Start failed: " + e.message; }
+    setTimeout(refresh, 800);
+  };
+  $("stop").onclick = async () => {
+    $("status").textContent = "Stopping...";
+    try { await api("/api/stop", { method: "POST" }); } catch (e) { $("status").textContent = "Stop failed: " + e.message; }
+    if (currentTab === "monitor") showMonOff();
+    setTimeout(refresh, 800);
+  };
+  function applyTheme(t, save) {
+    t = t === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = t;
+    try { localStorage.setItem("bodsaipanel.theme", t); } catch (e) {}
+    const sel = $("set-theme"); if (sel) sel.value = t;
+    if (save) {
+      api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+                             body: JSON.stringify({ theme: t }) }).catch(() => {});
+    }
+  }
+  $("theme").onclick = () => {
+    applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
+  };
+  try { const t = localStorage.getItem("bodsaipanel.theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+
+  $("m-unload").onclick = async () => {
+    const b = $("m-unload"); b.disabled = true;
+    try { await api("/api/engine/unload", { method: "POST" }); } catch (e) { showMonOff("Unload failed: " + e.message); }
+    b.disabled = false; setTimeout(pollMonitor, 600);
+  };
+  $("m-load").onclick = async () => {
+    const b = $("m-load"); b.disabled = true;
+    try { await api("/api/engine/load", { method: "POST" }); } catch (e) { showMonOff("Load failed: " + e.message); }
+    b.disabled = false; setTimeout(pollMonitor, 1200);
+  };
+
+  $("preset-apply").onclick = applyPreset;
+  $("preset-save").onclick = savePreset;
+  $("preset-del").onclick = deletePreset;
+  $("bench-run").onclick = runBench;
+  $("crash-restart").onclick = async () => {
+    if (!lastCrash || !lastCrash.model_key) return;
+    $("crashinfo").textContent = "Restarting " + lastCrash.model_key + " ...";
+    try {
+      await api("/api/start", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(Object.assign({ model: lastCrash.model_key, context: lastCrash.context }, adv)) });
+    } catch (e) { $("crashinfo").textContent = "Restart failed: " + e.message; }
+    setTimeout(refresh, 800);
+  };
+
+  const FALLBACK_CTX = { "Q8_0": [65536, 131072, 262144, 524288, 1048576],
+                         "UD-IQ4_XS": [65536, 131072, 262144, 524288],
+                         "SQ-15": [65536, 131072, 262144] };
+  let autoOn = false, setBusy = false;
+
+  function drawSetModels(want) {
+    const sel = $("set-model"); sel.innerHTML = "";
+    for (const m of models) {
+      const o = document.createElement("option");
+      o.value = m.key; o.textContent = m.name + " - " + m.key;
+      sel.appendChild(o);
+    }
+    if (!models.length) {
+      for (const k of Object.keys(FALLBACK_CTX)) {
+        const o = document.createElement("option"); o.value = k; o.textContent = k; sel.appendChild(o);
+      }
+    }
+    const keys = Array.prototype.map.call(sel.options, (o) => o.value);
+    sel.value = keys.includes(want) ? want : (keys[0] || "Q8_0");
+  }
+
+  function drawSetContexts(modelKey, want) {
+    const m = models.find((x) => x.key === modelKey);
+    let list = (m && m.contexts && m.contexts.length) ? m.contexts.slice() : (FALLBACK_CTX[modelKey] || [262144]);
+    if (m && m.max_context) list = list.filter((v) => v <= m.max_context);
+    if (!list.length) list = [262144];
+    const mx = Math.max.apply(null, list);
+    const sel = $("set-context"); sel.innerHTML = "";
+    for (const v of list) {
+      const o = document.createElement("option");
+      o.value = String(v); o.textContent = kb(v) + (v === mx ? " - max" : "");
+      sel.appendChild(o);
+    }
+    const w = Number(want);
+    const pick = list.includes(w) ? w : (list.includes(262144) ? 262144 : mx);
+    sel.value = String(pick);
+  }
+
+  function applySettings(s) {
+    $("set-theme").value = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+    drawSetModels(s.default_model);
+    drawSetContexts($("set-model").value, s.default_context);
+    $("set-kv").value = s.kv;
+    $("set-mtp").value = s.mtp;
+    $("set-vision").value = s.vision;
+    $("set-parallel").value = String(s.parallel);
+    $("set-effort").value = s.effort;
+    $("set-idle").value = String(s.idle);
+  }
+
+  function applyAutostart(on) {
+    autoOn = !!on;
+    const b = $("auto-toggle"), badge = $("auto-badge");
+    b.disabled = false;
+    b.textContent = autoOn ? "Enabled" : "Disabled";
+    b.title = autoOn ? "Click to disable" : "Click to enable";
+    b.setAttribute("aria-pressed", String(autoOn));
+    badge.dataset.s = autoOn ? "ok" : "idle";
+    badge.textContent = autoOn ? "enabled" : "disabled";
+    $("auto-note").textContent = (autoOn ? "Enabled" : "Disabled") +
+      " - starts the helper only, not the browser.";
+  }
+
+  async function loadAutostart() {
+    const badge = $("auto-badge");
+    badge.dataset.s = "idle"; badge.textContent = "checking";
+    $("auto-toggle").disabled = true;
+    try { const st = await api("/api/autostart"); applyAutostart(st.enabled); }
+    catch (e) {
+      badge.dataset.s = "bad"; badge.textContent = "error";
+      $("auto-note").textContent = "Could not check autostart: " + e.message;
+      $("auto-toggle").disabled = false;
+    }
+  }
+
+  async function loadSetOpencode() {
+    const badge = $("set-oc-status");
+    badge.dataset.s = "idle"; badge.textContent = "checking";
+    try {
+      const d = await api("/api/opencode");
+      const good = !!(d.ok && d.provider_found && (!d.missing || !d.missing.length));
+      badge.dataset.s = good ? "ok" : "bad";
+      badge.textContent = good ? "configured" : (d.ok ? "needs setup" : "unreadable");
+      kvRows($("set-oc-kv"), [["Config", d.ok ? "read" : "missing"],
+                              ["Provider", d.provider_found ? "strata" : "absent"],
+                              ["Models", (d.models || []).length + " listed"]]);
+      const miss = d.missing || [];
+      $("set-oc-missing").textContent = miss.length ? ("Missing: " + miss.join(", ")) : "All expected models present.";
+      $("set-oc-missing").style.color = miss.length ? "var(--warn)" : "var(--muted)";
+    } catch (e) {
+      badge.dataset.s = "bad"; badge.textContent = "error";
+      $("set-oc-missing").textContent = "Could not read /api/opencode: " + e.message;
+      $("set-oc-missing").style.color = "var(--warn)";
+    }
+  }
+
+  async function loadAbout() {
+    try {
+      const v = await api("/api/version");
+      $("set-ver").textContent = "v" + v.panel;
+      const rows = [["Panel", "v" + v.panel], ["Strata", String(v.strata || "unknown")],
+                    ["Python", String(v.python || "unknown")],
+                    ["Panel port", String(v.port)], ["Engine port", String(v.engine)]];
+      try {
+        const sys = await api("/api/sys");
+        rows.push(["GPU", sys.gpu_name || "--"]);
+        rows.push(["RAM total", sys.ram_total_gb != null ? sys.ram_total_gb + " GB" : "--"]);
+      } catch (e) {
+        rows.push(["GPU", "--"]); rows.push(["RAM total", "--"]);
+      }
+      kvRows($("set-about"), rows);
+    } catch (e) {
+      $("set-ver").textContent = "unavailable";
+      kvRows($("set-about"), [["Version", "unavailable"], ["Error", e.message]]);
+    }
+  }
+
+  async function loadSettingsPage() {
+    if (setBusy) return;
+    const badge = $("set-badge");
+    badge.dataset.s = "idle"; badge.textContent = "loading";
+    $("set-status").textContent = "Loading settings...";
+    try {
+      const s = await api("/api/settings");
+      if (!models.length) { try { await loadModels(); } catch (e) {} }
+      applySettings(s);
+      $("set-status").textContent = "Loaded from G:\\qwen\\panel\\settings.json. Defaults are used by start requests that do not name them.";
+      badge.dataset.s = "ok"; badge.textContent = "ready";
+      loadAutostart(); loadSetOpencode(); loadAbout();
+    } catch (e) {
+      $("set-status").textContent = "Could not load settings: " + e.message;
+      badge.dataset.s = "bad"; badge.textContent = "error";
+    }
+  }
+
+  function bindSettings() {
+    $("set-model").onchange = () => {
+      drawSetContexts($("set-model").value, Number($("set-context").value));
+    };
+    $("set-theme").onchange = async () => {
+      const t = $("set-theme").value;
+      applyTheme(t, false);
+      try {
+        await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+                                    body: JSON.stringify({ theme: t }) });
+        $("set-status").textContent = "Theme saved: " + (t === "light" ? "Light" : "Dark") + ".";
+      } catch (e) {
+        $("set-status").textContent = "Theme applied locally but not saved: " + e.message;
+      }
+    };
+    $("set-save").onclick = async () => {
+      if (setBusy) return;
+      setBusy = true;
+      const b = $("set-save"); b.disabled = true;
+      const st = $("set-save-status"); st.textContent = "Saving...";
+      try {
+        applyTheme($("set-theme").value, false);
+        const payload = {
+          kv: $("set-kv").value, mtp: $("set-mtp").value, vision: $("set-vision").value,
+          parallel: Number($("set-parallel").value), effort: $("set-effort").value,
+          idle: String($("set-idle").value), default_model: $("set-model").value,
+          default_context: Number($("set-context").value), theme: $("set-theme").value
+        };
+        const saved = await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                   body: JSON.stringify(payload) });
+        applySettings(saved);
+        $("set-saved").dataset.s = "ok"; $("set-saved").textContent = "saved";
+        st.textContent = "Saved " + new Date().toLocaleTimeString() + ".";
+        $("set-status").textContent = "Launch defaults saved. They are used by start requests that do not name them.";
+      } catch (e) {
+        st.textContent = "Save failed: " + e.message;
+      }
+      b.disabled = false; setBusy = false;
+    };
+    $("auto-toggle").onclick = async () => {
+      const b = $("auto-toggle"); b.disabled = true;
+      try {
+        const st = await api("/api/autostart", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                 body: JSON.stringify({ on: !autoOn }) });
+        applyAutostart(st.enabled);
+      } catch (e) {
+        b.disabled = false;
+        try { applyAutostart((await api("/api/autostart")).enabled); } catch (e2) {}
+        $("auto-note").textContent = "Change failed: " + e.message;
+      }
+    };
+    $("set-oc-check").onclick = loadSetOpencode;
+    document.querySelectorAll("#view-settings [data-folder]").forEach((b) => {
+      b.onclick = async () => {
+        const which = b.dataset.folder;
+        b.disabled = true;
+        try {
+          await api("/api/open-folder", { method: "POST", headers: { "Content-Type": "application/json" },
+                                          body: JSON.stringify({ which: which }) });
+          $("set-folder-status").textContent = "Opened " + which + ".";
+        } catch (e) {
+          $("set-folder-status").textContent = "Open failed: " + e.message;
+        }
+        b.disabled = false;
+      };
+    });
+    $("set-clear").onclick = () => {
+      if (!confirm("Clear the saved chat history? This cannot be undone.")) return;
+      try { localStorage.removeItem(CHAT_KEY); } catch (e) {}
+      chat = [];
+      const log = $("chat-log"); if (log) log.innerHTML = "";
+      renderChat();
+      $("chat-status").textContent = ""; $("chat-speed").textContent = "";
+      $("set-clear-status").textContent = "Chat history cleared.";
+    };
+  }
+
+  let catData = null, catFamily = "All", catRec = false, catSearch = "";
+  let catInstalling = false, catPollTimer = null;
+
+  function gbText(v) { return v == null ? "--" : (Math.round(Number(v) * 10) / 10) + " GB"; }
+
+  function catWarnText(m) {
+    if (m.fit === "needs-disk" && catData) {
+      const need = Math.max(0.1, m.disk_gb - catData.disk_free_gb);
+      return "needs " + (Math.round(need * 10) / 10) + " GB more disk";
+    }
+    if (m.fit === "needs-ram") return "needs more RAM";
+    if (m.fit === "tight") return "tight fit";
+    return "";
+  }
+
+  function drawCatHeader() {
+    const d = catData; if (!d) return;
+    $("cat-count").textContent = d.models.length + " builds - " + d.families.length + " families";
+    const box = $("cat-chips"); box.innerHTML = "";
+    const chips = [["RAM", gbText(d.ram_total_gb)],
+                   ["VRAM", d.vram_total_mb ? Math.round(d.vram_total_mb / 1024) + " GB" : "--"],
+                   ["G: free", gbText(d.disk_free_gb)]];
+    for (const pair of chips) {
+      const el = document.createElement("div"); el.className = "echip";
+      const k = document.createElement("span"); k.textContent = pair[0];
+      const v = document.createElement("b"); v.textContent = pair[1];
+      el.appendChild(k); el.appendChild(v); box.appendChild(el);
+    }
+  }
+
+  function drawCatFamilies() {
+    const d = catData; if (!d) return;
+    const box = $("cat-families"); box.innerHTML = "";
+    const list = [{ name: "All", count: d.models.length }].concat(d.families);
+    for (const f of list) {
+      const b = document.createElement("button");
+      b.type = "button"; b.textContent = f.name + " (" + f.count + ")";
+      b.setAttribute("aria-pressed", String(catFamily === f.name));
+      b.onclick = () => { catFamily = f.name; drawCatFamilies(); drawCatModels(); };
+      box.appendChild(b);
+    }
+    $("cat-rec").setAttribute("aria-pressed", String(catRec));
+  }
+
+  async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); return true; }
+    catch (e) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.select();
+        const ok = document.execCommand("copy"); ta.remove(); return ok;
+      } catch (e2) { return false; }
+    }
+  }
+
+  function setInstallBusy(on) {
+    catInstalling = !!on;
+    document.querySelectorAll("#cat-models [data-install]").forEach((b) => { b.disabled = catInstalling; });
+  }
+
+  function drawCatModels() {
+    const d = catData; if (!d) return;
+    const box = $("cat-models"); box.innerHTML = "";
+    const q = catSearch.trim().toLowerCase();
+    const list = d.models.filter((m) => {
+      if (catFamily !== "All" && m.family !== catFamily) return false;
+      if (catRec && !m.recommended) return false;
+      if (!q) return true;
+      return (m.family + " " + m.build + " " + m.variant + " " + m.note + " " + (m.tags || []).join(" ")).toLowerCase().indexOf(q) >= 0;
+    });
+    $("cat-shown").textContent = list.length + " shown";
+    if (!list.length) {
+      const p = document.createElement("p"); p.className = "muted";
+      p.textContent = "No models match these filters.";
+      box.appendChild(p); return;
+    }
+    for (const m of list) {
+      const card = document.createElement("div"); card.className = "card catcard";
+      const head = document.createElement("div"); head.className = "cathead";
+      const nm = document.createElement("span"); nm.className = "mname";
+      nm.textContent = m.family + " " + m.build; head.appendChild(nm);
+      if (m.installed) {
+        const b = document.createElement("span"); b.className = "badge";
+        b.dataset.s = "ok"; b.textContent = "installed"; head.appendChild(b);
+      }
+      if (m.recommended) {
+        const b = document.createElement("span"); b.className = "badge rec";
+        b.textContent = "recommended"; head.appendChild(b);
+      }
+      const warn = catWarnText(m);
+      if (warn) {
+        const b = document.createElement("span"); b.className = "badge";
+        b.dataset.s = "warn"; b.textContent = warn; head.appendChild(b);
+      }
+      card.appendChild(head);
+      const meta = document.createElement("div"); meta.className = "mmeta";
+      meta.textContent = gbText(m.size_gb) + " download - ~" + gbText(m.ram_gb) + " RAM - " + m.variant +
+        (m.context_max ? " - max " + kb(m.context_max) : "");
+      card.appendChild(meta);
+      const note = document.createElement("div"); note.className = "hint";
+      note.style.marginTop = "6px"; note.textContent = m.note; card.appendChild(note);
+      const acts = document.createElement("div"); acts.className = "actions"; acts.style.marginTop = "10px";
+      const copy = document.createElement("button"); copy.className = "btn"; copy.type = "button";
+      copy.textContent = "Copy install command";
+      const ins = document.createElement("button"); ins.className = "btn primary"; ins.type = "button";
+      ins.textContent = "Install (download only)"; ins.dataset.install = "1";
+      ins.disabled = catInstalling;
+      const st = document.createElement("span"); st.className = "status"; st.textContent = m.reason;
+      copy.onclick = async () => {
+        const ok = await copyText(m.install_cmd);
+        st.textContent = ok ? "Command copied." : m.install_cmd;
+      };
+      ins.onclick = async () => {
+        if (!confirm("Download " + gbText(m.size_gb) + " for " + m.family + " " + m.build +
+                     "? It will NOT start a model.")) return;
+        ins.disabled = true; setInstallBusy(true);
+        try {
+          await api("/api/install", { method: "POST", headers: { "Content-Type": "application/json" },
+                                      body: JSON.stringify({ family: m.install_family, build: m.install_model }) });
+          $("cat-progress").hidden = false;
+          $("cat-inst-name").textContent = m.family + " " + m.build;
+          $("cat-inst-badge").dataset.s = "queued"; $("cat-inst-badge").textContent = "installing";
+          $("cat-inst-log").textContent = ""; $("cat-inst-status").textContent = "Starting download...";
+          startInstallPoll();
+        } catch (e) {
+          ins.disabled = false; setInstallBusy(false);
+          st.textContent = "Install failed: " + e.message;
+        }
+      };
+      acts.appendChild(copy); acts.appendChild(ins); acts.appendChild(st);
+      card.appendChild(acts); box.appendChild(card);
+    }
+  }
+
+  function showInstall(st) {
+    const card = $("cat-progress"); card.hidden = false;
+    $("cat-inst-name").textContent = st.name || "--";
+    const badge = $("cat-inst-badge");
+    if (st.installing) { badge.dataset.s = "queued"; badge.textContent = "installing"; }
+    else if (st.rc === 0) { badge.dataset.s = "ok"; badge.textContent = "done"; }
+    else { badge.dataset.s = "bad"; badge.textContent = "failed"; }
+    $("cat-inst-log").textContent = st.tail || "(no log yet)";
+    if (st.installing) {
+      $("cat-inst-status").textContent = "Downloading in the background - no model is started.";
+    } else if (st.rc === 0) {
+      $("cat-inst-status").textContent = "installed - Strata will find it on its next start.";
+    } else if (st.rc != null) {
+      $("cat-inst-status").textContent = "Install exited with code " + st.rc + " - see G:\\qwen\\logs\\panel-install.log.";
+    }
+    setInstallBusy(st.installing);
+  }
+
+  async function pollInstallState() {
+    catPollTimer = null;
+    let st = null;
+    try { st = await api("/api/install/state"); }
+    catch (e) { catPollTimer = setTimeout(pollInstallState, 4000); return; }
+    showInstall(st);
+    if (st.installing) catPollTimer = setTimeout(pollInstallState, 2000);
+  }
+
+  function startInstallPoll() {
+    if (catPollTimer) return;
+    pollInstallState();
+  }
+
+  async function loadCatalog() {
+    try {
+      catData = await api("/api/catalog");
+      drawCatHeader(); drawCatFamilies(); drawCatModels();
+      const st = await api("/api/install/state");
+      if (st.installing) { showInstall(st); startInstallPoll(); }
+    } catch (e) {
+      $("cat-count").textContent = "unavailable";
+      $("cat-chips").innerHTML = '<span class="muted">Could not load the catalog: ' + escH(e.message) + '</span>';
+    }
+  }
+
+  $("cat-rec").onclick = () => {
+    catRec = !catRec;
+    $("cat-rec").setAttribute("aria-pressed", String(catRec));
+    drawCatModels();
+  };
+  $("cat-search").oninput = () => { catSearch = $("cat-search").value || ""; drawCatModels(); };
+  $("cat-inst-hide").onclick = () => { $("cat-progress").hidden = true; };
+
+  loadAdv(); bindAdv();
+  bindSettings();
+  loadPresets(); loadOpencode();
+  loadModels(); refresh();
+  setInterval(refresh, 2500);
+  setInterval(loadOpencode, 30000);
+})();
+</script>
+</body></html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def _send(self, body, ctype, code=200):
+        self.send_response(code)
+        self._cors()
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(json.dumps(obj).encode(), "application/json", code)
+
+    def _proxy(self, method, path, body=None, timeout=15):
+        req = urllib.request.Request(ENGINE + path, data=body, method=method)
+        req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                self._send(r.read(), "application/json", r.status)
+        except urllib.error.HTTPError as e:
+            try:
+                data = e.read()
+            except Exception:
+                data = b'{"error":"upstream error"}'
+            self._send(data, "application/json", e.code)
+        except Exception as e:  # noqa: BLE001
+            down = isinstance(e, urllib.error.URLError)
+            self._json({"error": "engine-not-running" if down else "engine-error",
+                        "detail": str(e)}, 503 if down else 502)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/", "/index.html"):
+            return self._send(PANEL.encode(), "text/html; charset=utf-8")
+        if path == "/api/models":
+            out = []
+            for m in MODELS:
+                ready = True if not m["shard1"] else os.path.isfile(
+                    os.path.join(m["path"], m["shard1"]))
+                out.append({"key": m["key"], "name": m["name"], "meta": m["meta"],
+                            "label": m["label"], "ready": ready, "api": m["api"],
+                            "contexts": m["ctx"], "max_context": max(m["ctx"]),
+                            "est": m.get("est", {})})
+            return self._json({"models": out})
+        if path == "/api/state":
+            st = engine_status()
+            with lock:
+                starting = state["starting"]
+                rc = state["rc"]
+                key = state["key"]
+                cur = by_api(st.get("model_id")) if st.get("serving") else None
+                if st["serving"]:
+                    last_serving.update(seen=True,
+                                        key=(cur["key"] if cur else last_serving["key"]),
+                                        api=st.get("model_id"),
+                                        context=st.get("context") or 0)
+                crashed = bool(last_serving["seen"]) and not st["serving"] and not starting
+                last = ({"model_key": last_serving["key"], "api": last_serving["api"],
+                         "context": last_serving["context"]}
+                        if last_serving["seen"] else None)
+            out = {"serving": st["serving"], "model_id": st["model_id"],
+                   "context": st["context"], "model_key": cur["key"] if cur else key,
+                   "starting": starting, "last_rc": rc, "crashed": crashed, "last": last}
+            if starting:
+                out["log_tail"] = tail()
+            return self._json(out)
+        if path == "/api/catalog":
+            return self._json(catalog_payload())
+        if path == "/api/install/state":
+            with install_lock:
+                out = dict(install_state)
+            out["tail"] = install_tail()
+            return self._json(out)
+        if path == "/api/sys":
+            out = {}
+            out.update(sys_mem())
+            out.update(gpu_info())
+            out.update(disk_g())
+            out["trunks"] = list_trunks()
+            return self._json(out)
+        if path == "/api/engine/metrics":
+            return self._proxy("GET", "/metrics?requests=all")
+        if path == "/api/engine/health":
+            return self._proxy("GET", "/health")
+        if path == "/api/log":
+            return self._json({"tail": tail(6000)})
+        if path == "/api/presets":
+            return self._json({"presets": load_presets()})
+        if path == "/api/opencode":
+            return self._json(opencode_status())
+        if path == "/api/settings":
+            return self._json(load_settings())
+        if path == "/api/version":
+            return self._json(version_info())
+        if path == "/api/autostart":
+            return self._json(autostart_state())
+        self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        if path == "/api/chat":
+            raw_msgs = body.get("messages")
+            if not isinstance(raw_msgs, list):
+                return self._json({"error": "messages required"}, 400)
+            msgs = []
+            for m in raw_msgs:
+                if not isinstance(m, dict):
+                    continue
+                role = m.get("role")
+                content = m.get("content")
+                if role not in ("user", "assistant", "system") or not isinstance(content, str):
+                    continue
+                msgs.append({"role": role, "content": content})
+            if not msgs:
+                return self._json({"error": "messages required"}, 400)
+            try:
+                mt = int(body.get("max_tokens") or 2048)
+            except Exception:
+                mt = 2048
+            mt = max(1, min(8192, mt))
+            try:
+                temp = float(body.get("temperature") if body.get("temperature") is not None else 0.7)
+            except Exception:
+                temp = 0.7
+            eff = str(body.get("reasoning_effort") or "high")
+            if eff not in ("high", "off"):
+                eff = "high"
+            st = engine_status()
+            if not st.get("serving") or not st.get("model_id"):
+                return self._json({"error": "engine-not-running"}, 503)
+            payload = json.dumps({"model": st["model_id"], "messages": msgs,
+                                  "max_tokens": mt, "temperature": temp,
+                                  "reasoning_effort": eff, "stream": True}).encode()
+            req = urllib.request.Request(ENGINE + "/v1/chat/completions",
+                                         data=payload, method="POST")
+            req.add_header("Content-Type", "application/json")
+            try:
+                upstream = urllib.request.urlopen(req, timeout=900)
+            except urllib.error.HTTPError as e:
+                return self._json({"error": "engine HTTP %s" % e.code}, e.code)
+            except Exception:  # noqa: BLE001
+                return self._json({"error": "engine-not-running"}, 503)
+            self.send_response(200)
+            self._cors()
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                with upstream:
+                    for raw in upstream:
+                        if not raw:
+                            continue
+                        try:
+                            self.wfile.write(raw)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            break
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        if path == "/api/bench":
+            prompt = str(body.get("prompt") or "")
+            try:
+                mt = int(body.get("max_tokens") or 128)
+            except Exception:
+                mt = 128
+            mt = max(1, min(8192, mt))
+            res, code = run_bench(prompt, mt)
+            return self._json(res, code)
+        if path == "/api/presets":
+            name = str(body.get("name") or "").strip()
+            m = by_key(str(body.get("model") or ""))
+            if not name:
+                return self._json({"error": "name required"}, 400)
+            if not m:
+                return self._json({"error": "unknown model"}, 400)
+            try:
+                want = int(body.get("context") or m["ctx"][-1])
+            except Exception:
+                want = m["ctx"][-1]
+            ctx = min(m["ctx"], key=lambda c: abs(c - want))
+            entry = {"model": m["key"], "context": ctx}
+            entry.update(clean_opts(body))
+            presets = load_presets()
+            presets[name] = entry
+            if not save_presets(presets):
+                return self._json({"error": "could not save presets.json"}, 500)
+            return self._json({"ok": True, "name": name, "preset": entry})
+        if path == "/api/presets/delete":
+            name = str(body.get("name") or "").strip()
+            presets = load_presets()
+            if name not in presets:
+                return self._json({"error": "no such preset"}, 404)
+            del presets[name]
+            if not save_presets(presets):
+                return self._json({"error": "could not save presets.json"}, 500)
+            return self._json({"ok": True, "name": name})
+        if path == "/api/free-trunk":
+            raw = str(body.get("name") or "")
+            name = os.path.basename(raw)
+            if raw != name or not (name.startswith("trunk40") and name.endswith(".gguf")):
+                return self._json({"error": "invalid name"}, 400)
+            found = None
+            try:
+                for entry in os.scandir(MODELS_DIR):
+                    if not entry.is_dir():
+                        continue
+                    cand = os.path.join(entry.path, name)
+                    if os.path.isfile(cand):
+                        found = cand
+                        break
+            except OSError:
+                pass
+            if not found:
+                return self._json({"error": "trunk file not found"}, 404)
+            try:
+                size = os.path.getsize(found)
+                os.remove(found)
+            except OSError as e:
+                return self._json({"error": str(e)}, 500)
+            return self._json({"ok": True, "name": name, "freed_gb": round(size / 2**30, 2)})
+        if path == "/api/engine/unload":
+            return self._proxy("POST", "/unload", b"{}", timeout=60)
+        if path == "/api/engine/load":
+            return self._proxy("POST", "/load", b"{}", timeout=300)
+        if path == "/api/settings":
+            cur = load_settings()
+            model_key = body.get("default_model", cur["default_model"])
+            if not by_key(model_key):
+                return self._json({"error": "unknown default_model"}, 400)
+            out = dict(cur)
+            for key in DEFAULTS:
+                if key not in body:
+                    continue
+                val = _clean_setting(key, body[key], model_key)
+                if val is None:
+                    return self._json({"error": "invalid " + key}, 400)
+                out[key] = val
+            out["default_model"] = model_key
+            if "default_context" not in body:
+                m = by_key(model_key)
+                out["default_context"] = min(m["ctx"], key=lambda c: abs(c - out["default_context"]))
+            if not save_settings(out):
+                return self._json({"error": "could not save settings.json"}, 500)
+            return self._json(out)
+        if path == "/api/autostart":
+            on = body.get("on")
+            if not isinstance(on, bool):
+                return self._json({"error": "on must be true or false"}, 400)
+            ok, err = apply_autostart(on)
+            if not ok:
+                return self._json({"error": err}, 500)
+            return self._json(autostart_state())
+        if path == "/api/open-folder":
+            which = str(body.get("which") or "")
+            target = FOLDERS.get(which)
+            if not target:
+                return self._json({"error": "unknown folder"}, 400)
+            try:
+                os.startfile(target)
+            except Exception as e:  # noqa: BLE001
+                return self._json({"error": str(e)}, 500)
+            return self._json({"ok": True, "which": which, "path": target})
+        if path == "/api/install":
+            entry = find_catalog(str(body.get("family") or ""), str(body.get("build") or ""))
+            if not entry:
+                return self._json({"error": "unknown family/build"}, 400)
+            name = entry["family"] + " " + entry["build"]
+            with install_lock:
+                if install_state["installing"]:
+                    return self._json({"error": "an install is already running"}, 409)
+                install_state.update(installing=True, name=name, rc=None)
+            threading.Thread(target=run_install, args=(entry,), daemon=True).start()
+            return self._json({"accepted": True, "name": name,
+                               "family": entry["install_family"],
+                               "build": entry["install_model"],
+                               "log": INSTALL_LOG}, 202)
+        if path == "/api/start":
+            m = by_key(str(body.get("model") or ""))
+            if not m:
+                return self._json({"error": "unknown model"}, 400)
+            try:
+                want = int(body.get("context") or 262144)
+            except Exception:
+                want = 262144
+            ctx = min(m["ctx"], key=lambda c: abs(c - want))
+            defaults = load_settings()
+            opts_src = dict(body)
+            for key in ("kv", "mtp", "vision", "parallel", "effort"):
+                if opts_src.get(key) is None or str(opts_src.get(key)) == "":
+                    opts_src[key] = defaults.get(key)
+            if opts_src.get("idle") is None or str(opts_src.get("idle")) == "":
+                opts_src["idle"] = IDLE_FROM_SETTINGS.get(str(defaults.get("idle")), "off")
+            opts = clean_opts(opts_src)
+            with lock:
+                if state["starting"]:
+                    return self._json({"error": "a start is already running"}, 409)
+                state.update(starting=True, rc=None, key=m["key"], ctx=ctx)
+            threading.Thread(target=run_start, args=(m, ctx, opts), daemon=True).start()
+            return self._json({"accepted": True, "model": m["key"], "context": ctx,
+                               "opts": opts}, 202)
+        if path == "/api/stop":
+            try:
+                flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                subprocess.run([STRATA, "launch", "--stop"], timeout=180,
+                               creationflags=flags, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+                return self._json({"stopped": True})
+            except Exception as e:  # noqa: BLE001
+                return self._json({"error": str(e)}, 500)
+        self._json({"error": "not found"}, 404)
+
+
+if __name__ == "__main__":
+    try:
+        os.makedirs(os.path.dirname(PIDFILE), exist_ok=True)
+        with open(PIDFILE, "w") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+    print("BoDsAiPaNeL on http://%s:%d/" % (HOST, PORT))
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

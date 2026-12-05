@@ -29,7 +29,7 @@ ORDER = ("Compact", "Balanced", "Ultra")          # smallest first: the builds t
 #: the fourth build, Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04): NEVER recommended by the rule, offered next to the three; ESTIMATE until Q4-GGUF sends the real sizes.  Its trunk is read
 #: from the card like a build; shard 2 holds the PLE table (11.5 GB IQ4_NL), which the engine reads with --ple-gguf, so no separate PLE file is downloaded for it.
 GGUF_BUILD = "UD-Q4_K_XL"
-GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS")      # the same three as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
+GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "Q8_0")      # the same three as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
 GGUF_TRUNK_BYTES = 24_719_106_144          # shard 1 of the DEFAULT build (the model without the PLE table), the real size; gguf_trunk_bytes(build) for each quant
 GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (IQ4_NL), the real size
 GGUF_MMPROJ_BYTES = 902_822_144            # mmproj-BF16.gguf, the real size
@@ -263,6 +263,13 @@ def gguf_trunk_bytes(build: str | None = None) -> int:
     return int(q["shard1"][1]) if q["shard1"][1] else GGUF_TRUNK_BYTES
 
 
+def gguf_ple_bytes(build: str | None = None) -> int:
+    """Shard 2 of a quant (the PLE table): its pinned size; the default build's is GGUF_PLE_BYTES."""
+    q = gguf_quant(build)
+    shard2 = q.get("shard2")
+    return int(shard2[1]) if shard2 and shard2[1] else GGUF_PLE_BYTES
+
+
 def gguf_vram_min_gib(build: str | None = None) -> float:
     """The card that holds the trunk of a quant (a hint: below it the rest streams from RAM)."""
     return float(gguf_quant(build)["vram_min_gib"])
@@ -272,7 +279,7 @@ def gguf_plan(vram_gib: float | None, ram_gib: float | None, *, unified: bool = 
     """(video memory need GiB, RAM need GiB, mode) of the UD-Q4_K_XL build: the trunk (+ drafter, Loop file) + the K/V memory of `ctx` + the working memory on the card; the PLE table (shard 2) and what does
     not fit the card in RAM (or in the one pool).  setup.qwen4_gguf_advise and kv_fits use this one rule."""
     need = (gguf_trunk_bytes(build) + (GGUF_MTP_BYTES if mtp else 0) + (LOOP_BYTES if loop else 0)) / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
-    ple = GGUF_PLE_BYTES / GIB
+    ple = gguf_ple_bytes(build) / GIB
     if unified:
         pool = float(vram_gib or ram_gib or 0.0)
         return need, need + ple + UMA_RESERVE_GIB, "unified" if need + ple <= pool - UMA_RESERVE_GIB else "drive"
