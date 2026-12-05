@@ -74,19 +74,19 @@ MODELS = [
      "label": "Qwen4-35B-A3B Uncensored Q8_0 - 55 GB, uncensored", "family": "qwen4-35b-a3b",
      "path": r"G:\qwen\models\qwen4-uncensored",
      "shard1": "Qwen4-35B-A3B-Uncensored-Q8_0.gguf",
-     "api": "qwen4-35b-a3b-uncensored-q8", "ctx": GGUF_CTX,
+     "api": "qwen4-35b-a3b-uncensored-q8", "ctx": GGUF_CTX, "pack": "qwen4-35b-a3b-uncensored-q8",
      "est": {"ram_base_gb": 52.0, "vram_base_gb": 14.8, "kv_kb_per_token": 10.6}},
     {"key": "UD-IQ4_XS", "name": "Qwen3.8-Flash-Next UD-IQ4_XS", "meta": "Flash-Next - 87 GB",
      "label": "Qwen3.8-Flash-Next UD-IQ4_XS - 87 GB", "family": "unsloth",
      "path": r"G:\qwen\models\unsloth-UD-IQ4_XS",
      "shard1": "Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf",
-     "api": "qwen3.8-flash-next-ud-iq4_xs", "ctx": [65536, 131072, 262144, 524288],
+     "api": "qwen3.8-flash-next-ud-iq4_xs", "ctx": [65536, 131072, 262144, 524288], "pack": "unsloth-ud-iq4_xs",
      "est": {"ram_base_gb": 62.0, "vram_base_gb": 14.8, "kv_kb_per_token": 12.0}},
     {"key": "SQ-15", "name": "Inkling-2-Mini SQ-15", "meta": "Inkling - 14 GB - fast",
      "label": "Inkling-2-Mini SQ-15 - 14 GB, fast", "family": "inkling-2-mini",
      "path": r"G:\qwen\models\inkling-2-mini",
      "shard1": "Inkling-2-Mini-SQ-15.strata",
-     "api": "inkling-2-mini-sq-15", "ctx": [65536, 131072, 262144],
+     "api": "inkling-2-mini-sq-15", "ctx": [65536, 131072, 262144], "pack": "inkling-2-mini-sq-15",
      "est": {"ram_base_gb": 2.5, "vram_base_gb": 13.8, "kv_kb_per_token": 6.0}},
 ]
 
@@ -1503,8 +1503,8 @@ PANEL = r"""<!doctype html>
   .bar{height:10px;border-radius:8px;background:var(--bar);overflow:hidden;margin:8px 0 12px}
   .bar>div{height:100%;width:0;background:linear-gradient(90deg,var(--pri),var(--pri2));
            transition:width .5s cubic-bezier(.2,.7,.3,1)}
-  .kv{display:grid;grid-template-columns:1fr auto;gap:4px 12px;font-size:13px;color:var(--muted)}
-  .kv b{color:var(--ink);font-weight:650;font-variant-numeric:tabular-nums}
+  .kv{display:grid;grid-template-columns:minmax(84px,max-content) minmax(0,1fr);gap:4px 12px;font-size:13px;color:var(--muted);align-items:start}
+  .kv b{color:var(--ink);font-weight:650;font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:anywhere;text-align:right}
   code{background:var(--bg);border:1px solid var(--line);padding:1px 6px;border-radius:7px;font-size:12px}
   a{color:var(--accent)}
   .hint{color:var(--muted);font-size:12.5px;line-height:1.65}
@@ -1664,6 +1664,7 @@ PANEL = r"""<!doctype html>
         <div class="actions">
           <button class="btn primary" id="start">Start model</button>
           <button class="btn" id="stop">Stop</button>
+          <button class="btn" id="delete-model" type="button" style="border-color:rgba(239,68,68,.45);color:#f87171" title="Delete this model's files from disk">Delete files</button>
           <span class="status" id="status">Checking&hellip;</span>
         </div>
         <details id="advanced">
@@ -2610,7 +2611,7 @@ PANEL = r"""<!doctype html>
     } catch (e) { $("status").textContent = "Save failed: " + e.message; }
   }
   async function deletePreset() {
-    const name = $("preset-sel").value; if (!name) return;
+    const name = $("preset-sel").value; if (!name) { $("status").textContent = "Select a preset first."; return; }
     if (!confirm("Delete preset \"" + name + "\"?")) return;
     try {
       await api("/api/presets/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: name }) });
@@ -2691,12 +2692,13 @@ PANEL = r"""<!doctype html>
       }
       $("start").disabled = !!st.starting;
       $("stop").disabled = !!st.starting;
+      $("delete-model").disabled = !!st.starting || !!st.serving;
 
       if (st.crashed && st.last && st.last.model_key) {
         const lm = models.find((x) => x.key === st.last.model_key);
         const nm = lm ? lm.name : st.last.model_key;
         $("crashbanner").hidden = false;
-        $("crashinfo").textContent = "Was serving " + (st.last.api || nm) + " at " + kb(st.last.context || 0) +
+        $("crashinfo").textContent = "Was serving " + nm + " at " + kb(st.last.context || 0) +
           ". The engine is unreachable - nothing is starting.";
         $("crash-restart").textContent = "Restart " + nm + " @ " + kb(st.last.context || 0);
         lastCrash = st.last;
@@ -2746,6 +2748,15 @@ PANEL = r"""<!doctype html>
     try { await api("/api/stop", { method: "POST" }); } catch (e) { $("status").textContent = "Stop failed: " + e.message; }
     if (currentTab === "monitor") showMonOff();
     setTimeout(refresh, 800);
+  };
+  $("delete-model").onclick = async () => {
+    const m = selected(); if (!m) return;
+    if (!confirm("Delete " + m.name + "?\n\nThis removes its files from disk. It cannot be undone.")) return;
+    try {
+      const r = await api("/api/delete-model", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: m.key }) });
+      $("status").textContent = "Deleted " + m.name + " (" + fmtN(r.freed_gb, 2) + " GB freed)";
+      await loadModels(); await refresh();
+    } catch (e) { $("status").textContent = "Delete failed: " + e.message; }
   };
   function applyTheme(t, save) {
     t = t === "light" ? "light" : "dark";
@@ -4544,6 +4555,52 @@ class Handler(BaseHTTPRequestHandler):
             if not save_presets(presets):
                 return self._json({"error": "could not save presets.json"}, 500)
             return self._json({"ok": True, "name": name})
+        if path == "/api/delete-model":
+            m = by_key(str(body.get("model") or ""))
+            if not m:
+                return self._json({"error": "unknown model"}, 400)
+            st = engine_status()
+            with lock:
+                busy = state["starting"]
+            if st.get("serving") or busy:
+                return self._json({"error": "stop the model before deleting its files"}, 409)
+            target = m.get("path")
+            if not target:
+                return self._json({"error": "this model has no folder to delete"}, 400)
+            root = os.path.abspath(MODELS_DIR)
+            target_abs = os.path.abspath(target)
+            try:
+                inside = os.path.commonpath([root, target_abs]) == root
+            except ValueError:
+                inside = False
+            if not inside or target_abs == root:
+                return self._json({"error": "model folder is outside the models directory"}, 400)
+            freed = 0
+            try:
+                for base, _dirs, names in os.walk(target_abs):
+                    for n in names:
+                        try:
+                            freed += os.path.getsize(os.path.join(base, n))
+                        except OSError:
+                            pass
+                shutil.rmtree(target_abs)
+            except OSError as e:
+                return self._json({"error": str(e)}, 500)
+            pack = str(m.get("pack") or "")
+            if pack and os.path.basename(pack) == pack:
+                pd = os.path.join(DATA, "packs", pack)
+                if os.path.isdir(pd):
+                    try:
+                        for base, _dirs, names in os.walk(pd):
+                            for n in names:
+                                try:
+                                    freed += os.path.getsize(os.path.join(base, n))
+                                except OSError:
+                                    pass
+                        shutil.rmtree(pd)
+                    except OSError:
+                        pass
+            return self._json({"ok": True, "model": m["key"], "freed_gb": round(freed / 2**30, 2)})
         if path == "/api/free-trunk":
             raw = str(body.get("name") or "")
             name = os.path.basename(raw)
