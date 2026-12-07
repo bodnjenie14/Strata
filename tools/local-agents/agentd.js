@@ -1587,7 +1587,7 @@ async function route(req, res) {
     }
     if (body.model != null) {
       const m = String(body.model);
-      if (!/^strata\/.+/.test(m)) return sendJson(res, 400, { ok: false, error: 'model must be strata/<model>' });
+      if (!/^(strata|basalt)\/.+/.test(m)) return sendJson(res, 400, { ok: false, error: 'model must be strata/<model> or basalt/<model>' });
       config.model = m;
       sessions.clear();
       saveSessions();

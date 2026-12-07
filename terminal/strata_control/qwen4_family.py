@@ -331,6 +331,10 @@ BUILD_ABOUT = {
     "UD-IQ3_XXS": "Unsloth's UD-IQ3_XXS GGUF of the model (community-supported): the smallest, for 12 to 16 GB cards; prepared for the engine at install",
     "Q8_0": "Unsloth's Q8_0 GGUF of the model (community-supported): the reference-quality pick, largest and slowest; prepared for the engine at install",
     "Uncensored-Q8": "OpenUncensored's Qwen4-35B-A3B Uncensored/abliterated Q8_0 GGUF (single file, Apache-2.0); prepared for the engine at install",
+    "GSQ-IQ2_S": "ISTA-DASLab's GSQ-RCO IQ2_S GGUF of the model (community-supported): 2.75 bpw mixed, the smallest ISTA build; prepared for the engine at install",
+    "GSQ-Q2_K_XL": "ISTA-DASLab's GSQ-RCO Q2_K_XL GGUF of the model (community-supported): 3.0 bpw mixed, between IQ2_S and IQ3_XXS; prepared for the engine at install",
+    "GSQ-IQ3_XXS": "ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF of the model (community-supported): 3.25 bpw mixed; prepared for the engine at install",
+    "GSQ-IQ3_S": "ISTA-DASLab's GSQ-RCO IQ3_S GGUF of the model (community-supported): 3.5 bpw mixed, the best quality of the ISTA builds; prepared for the engine at install",
     "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
     "Balanced": "the middle build: for a 24 GB graphics card",
     "Ultra": "the best quality: for a card of 32 GB or more",
@@ -341,7 +345,7 @@ BUILD_ABOUT = {
 #: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
 #: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
 #: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
-GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "Q8_0", "Uncensored-Q8")      # Unsloth's quants (owner 2026-12-04: "all quants able to be picked"); the first is the default pick
+GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "Q8_0", "Uncensored-Q8", "GSQ-IQ2_S", "GSQ-Q2_K_XL", "GSQ-IQ3_XXS", "GSQ-IQ3_S")      # Unsloth's quants (owner 2026-12-04: "all quants able to be picked") plus ISTA-DASLab's GSQ-RCO mixes; the first is the default pick
 GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
@@ -363,6 +367,18 @@ GGUF_QUANTS = {
     "Uncensored-Q8": {"title": "Uncensored Q8_0 (OpenUncensored GGUF)", "hint": "uncensored/abliterated, single-file Q8_0", "top1": 0.99, "kl": 0.0, "vram_min_gib": 16.0, "extra_gb": 39.5, "trunk_view": 37_642_223_168, "pack": 1_000_000_000,
              "shard1": ("Qwen4-35B-A3B-Uncensored-Q8_0.gguf", 59_402_710_592, "5bfd1e957ebb901c1737ba6253f1fa1aa4bf1047355a06c4903d48028eb3580f"),
              "shard2": ("Qwen4-35B-A3B-Uncensored-Q8_0.gguf", 59_402_710_592, "5bfd1e957ebb901c1737ba6253f1fa1aa4bf1047355a06c4903d48028eb3580f")},
+    "GSQ-IQ2_S": {"title": "GSQ-RCO IQ2_S (ISTA GGUF)", "hint": "2.75 bpw mixed, the smallest ISTA build", "top1": None, "kl": None, "vram_min_gib": 16.0, "extra_gb": 15.4, "trunk_view": 11_886_391_840, "pack": 1_000_000_000,
+             "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13_386_391_840, "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"),
+             "shard2": ("Qwen4-35B-A3B-ngram-Q8_0.gguf", 21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e")},
+    "GSQ-Q2_K_XL": {"title": "GSQ-RCO Q2_K_XL (ISTA GGUF)", "hint": "3.0 bpw mixed, between IQ2_S and IQ3_XXS", "top1": None, "kl": None, "vram_min_gib": 16.0, "extra_gb": 16.5, "trunk_view": 12_962_927_136, "pack": 1_000_000_000,
+             "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf", 14_462_927_136, "a9664f034322c58aa2f2ccc39e7dc98e4b794ffcb835493eff1580a82b45071d"),
+             "shard2": ("Qwen4-35B-A3B-ngram-Q8_0.gguf", 21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e")},
+    "GSQ-IQ3_XXS": {"title": "GSQ-RCO IQ3_XXS (ISTA GGUF)", "hint": "3.25 bpw mixed, better quality than Q2_K_XL", "top1": None, "kl": None, "vram_min_gib": 16.0, "extra_gb": 17.5, "trunk_view": 14_037_914_144, "pack": 1_000_000_000,
+             "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 15_537_914_144, "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"),
+             "shard2": ("Qwen4-35B-A3B-ngram-Q8_0.gguf", 21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e")},
+    "GSQ-IQ3_S": {"title": "GSQ-RCO IQ3_S (ISTA GGUF)", "hint": "3.5 bpw mixed, the best quality of the ISTA builds", "top1": None, "kl": None, "vram_min_gib": 16.0, "extra_gb": 18.6, "trunk_view": 15_113_949_728, "pack": 1_000_000_000,
+             "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 16_613_949_728, "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"),
+             "shard2": ("Qwen4-35B-A3B-ngram-Q8_0.gguf", 21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e")},
 }
 #: the files every quant shares, by role -> (local name, bytes, sha256).  Shard 2 (the PLE / n-gram table, IQ4_NL) is BYTE-IDENTICAL in all three quants: ONE local name and one download per folder (it keeps the
 #: name it always had, so an existing UD-Q4_K_XL install is already complete); the picture reader is one file at the repo root; `mtp` is Unsloth's optional sidecar (the drafter is built, see GGUF_MTP_CHAIN).

@@ -7,6 +7,7 @@ context window.  The page keeps working while no model is running.
 Pure stdlib; no packages needed.
 """
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -33,6 +34,13 @@ ALLOWED_ORIGINS = {"http://127.0.0.1:8080", "http://127.0.0.1:8099"}
 GGUF_CTX = [65536, 131072, 262144, 524288, 1048576]
 
 MODELS_DIR = r"G:\qwen\models"
+GSQ_DIR = r"G:\qwen\models\qwen4-gsq"
+GSQ_SHARED = os.path.join(GSQ_DIR, "_shared")
+ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+ISTA_REVISION = "main"
+NGRAM_FILE = "Qwen4-35B-A3B-ngram-Q8_0.gguf"
+NGRAM_BYTES = 21_760_487_616
+NGRAM_SHA = "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
 PRESETS = r"G:\qwen\panel\presets.json"
 HIDDEN = r"G:\qwen\panel\hidden-models.json"
 OPENCODE = r"C:\Users\bodwo\.config\opencode\opencode.json"
@@ -45,19 +53,56 @@ AUTOSTART_ON = r"G:\qwen\panel\autostart-on.ps1"
 AUTOSTART_OFF = r"G:\qwen\panel\autostart-off.ps1"
 PANEL_DIR = r"G:\qwen\panel"
 LOGS_DIR = r"G:\qwen\logs"
-FOLDERS = {"models": MODELS_DIR, "data": DATA, "panel": PANEL_DIR, "logs": LOGS_DIR}
 AGENTD = "http://127.0.0.1:8097"
 AGENTD_DIR = r"G:\qwen\mcp"
 AGENTD_SCRIPT = os.path.join(AGENTD_DIR, "agentd.js")
 AGENTD_LOG = os.path.join(LOGS_DIR, "agentd.out.log")
 AGENTD_OC_LOG = os.path.join(LOGS_DIR, "opencode-agentd.log")
+
+# Basalt backend (v0.7.1).  The pack is a .basalt file read by the engine; the
+# panel only writes the config and spawns `basalt serve --config`.
+BASALT_APP = r"G:\qwen\basalt\app\basalt-v0.7.1-windows-x64"
+BASALT_EXE_REL = r"bin\basalt.exe"
+BASALT_MODELS = r"G:\qwen\basalt\models"
+BASALT_CONFIG = r"G:\qwen\basalt\basalt_config.json"
+BASALT_LOG = os.path.join(LOGS_DIR, "basalt.log")
+FOLDERS = {"models": MODELS_DIR, "data": DATA, "panel": PANEL_DIR, "logs": LOGS_DIR,
+           "basalt_app": BASALT_APP, "basalt_models": BASALT_MODELS}
+BASALT_HF = "https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt"
+BASALT_CTX = [65536, 131072, 262144]
+# Published Flash-Next pack sizes (GiB, on the card).  A file below 97% of its
+# size is still downloading; Start refuses it.
+BASALT_PACK_SIZES = [
+    ("Qwen3.8-FN-NVFP4-DQ6_K", 122.6, "default NVFP4 experts with Q6_K dense projections"),
+    ("Qwen3.8-FN-UD-Q6_K_XL", 161.2, "Unsloth UD-Q6_K_XL experts"),
+    ("Qwen3.8-FN-Q8_0", 179.0, "8-bit reference pack, largest and slowest"),
+]
+BASALT_OFFERS = [{"name": n, "gib": g, "note": t} for n, g, t in BASALT_PACK_SIZES]
+BASALT_SETTING_KEYS = (
+    "basalt_gpu", "basalt_ctx", "basalt_kv", "basalt_vision", "basalt_relaxed",
+    "basalt_resident", "basalt_vram_reserve", "basalt_ple_io",
+    "basalt_ple_inflight", "basalt_cache_disk", "basalt_idle_sleep",
+    "basalt_host", "basalt_port", "basalt_api_key",
+)
+
 DEFAULTS = {"kv": "int8", "mtp": "off", "vision": "off", "parallel": 1,
             "effort": "high", "idle": "off", "default_model": "Uncensored-Q8",
             "default_context": 262144, "theme": "dark", "mcp_enabled": True,
             "colab_quant": "2.51", "colab_ctx": 131072,
             "colab_session": "glm53", "colab_port": 18100,
             "colab_repo": "~/colab-scripts/colab-g4-glm53",
-            "colab_base": "http://127.0.0.1:18100/v1"}
+            "colab_base": "http://127.0.0.1:18100/v1",
+            "backend": "basalt",
+            "basalt_app": BASALT_APP, "basalt_exe": BASALT_EXE_REL,
+            "basalt_models": BASALT_MODELS, "basalt_config": BASALT_CONFIG,
+            "basalt_pack": "", "backend_url": ENGINE,
+            "basalt_gpu": "0", "basalt_ctx": 131072, "basalt_kv": "int8",
+            "basalt_vision": "off", "basalt_relaxed": 0.0,
+            "basalt_resident": True, "basalt_vram_reserve": 700,
+            "basalt_ple_io": "direct", "basalt_ple_inflight": 256,
+            "basalt_cache_disk": 0, "basalt_idle_sleep": 0,
+            "basalt_host": "127.0.0.1", "basalt_port": 8080,
+            "basalt_api_key": ""}
 
 ADV = {
     "kv": (("int8", "q4_0"), "int8"),
@@ -69,6 +114,19 @@ ADV = {
 }
 IDLE_SECONDS = {"off": 0, "1": 60, "5": 300, "15": 900, "30": 1800}
 IDLE_FROM_SETTINGS = {"off": "off", "60": "1", "300": "5", "900": "15", "1800": "30"}
+
+
+def ista_shard1(build):
+    short = build[4:] if build.startswith("GSQ-") else build
+    return "Qwen4-35B-A3B-GSQ-RCO-%s-00001-of-00002.gguf" % short
+
+
+def ista_hf(shard1, size, sha):
+    """The Hugging Face files of one ISTA GSQ-RCO build: its shard 1 plus the shared Q8 n-gram table."""
+    return {"repo": ISTA_REPO, "revision": ISTA_REVISION, "files": [
+        {"role": "shard1", "path": shard1, "size": size, "sha256": sha},
+        {"role": "shard2", "path": "ngram/" + NGRAM_FILE, "size": NGRAM_BYTES, "sha256": NGRAM_SHA}]}
+
 
 MODELS = [
     {"key": "Uncensored-Q8", "name": "Qwen4-35B-A3B Uncensored Q8_0", "meta": "Qwen4 - 55 GB - uncensored/abliterated",
@@ -89,6 +147,38 @@ MODELS = [
      "shard1": "Inkling-2-Mini-SQ-15.strata",
      "api": "inkling-2-mini-sq-15", "ctx": [65536, 131072, 262144], "pack": "inkling-2-mini-sq-15",
      "est": {"ram_base_gb": 2.5, "vram_base_gb": 13.8, "kv_kb_per_token": 6.0}},
+    {"key": "GSQ-IQ2_S", "name": "Qwen4-35B-A3B GSQ-RCO IQ2_S", "meta": "Qwen4 - 35.1 GB - ISTA GSQ-RCO",
+     "label": "Qwen4-35B-A3B GSQ-RCO IQ2_S - 35.1 GB, ISTA mixed GGUF", "family": "qwen4-35b-a3b",
+     "path": r"G:\qwen\models\qwen4-gsq\GSQ-IQ2_S",
+     "shard1": ista_shard1("GSQ-IQ2_S"),
+     "api": "qwen4-35b-a3b-gsq-iq2_s", "ctx": GGUF_CTX, "pack": "pack-GSQ-IQ2_S",
+     "est": {"ram_base_gb": 35.4, "vram_base_gb": 14.8, "kv_kb_per_token": 10.6},
+     "hf": ista_hf(ista_shard1("GSQ-IQ2_S"), 13_386_391_840,
+                   "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3")},
+    {"key": "GSQ-Q2_K_XL", "name": "Qwen4-35B-A3B GSQ-RCO Q2_K_XL", "meta": "Qwen4 - 36.2 GB - ISTA GSQ-RCO",
+     "label": "Qwen4-35B-A3B GSQ-RCO Q2_K_XL - 36.2 GB, ISTA mixed GGUF", "family": "qwen4-35b-a3b",
+     "path": r"G:\qwen\models\qwen4-gsq\GSQ-Q2_K_XL",
+     "shard1": ista_shard1("GSQ-Q2_K_XL"),
+     "api": "qwen4-35b-a3b-gsq-q2_k_xl", "ctx": GGUF_CTX, "pack": "pack-GSQ-Q2_K_XL",
+     "est": {"ram_base_gb": 36.5, "vram_base_gb": 14.8, "kv_kb_per_token": 10.6},
+     "hf": ista_hf(ista_shard1("GSQ-Q2_K_XL"), 14_462_927_136,
+                   "a9664f034322c58aa2f2ccc39e7dc98e4b794ffcb835493eff1580a82b45071d")},
+    {"key": "GSQ-IQ3_XXS", "name": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS", "meta": "Qwen4 - 37.3 GB - ISTA GSQ-RCO",
+     "label": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS - 37.3 GB, ISTA mixed GGUF", "family": "qwen4-35b-a3b",
+     "path": r"G:\qwen\models\qwen4-gsq\GSQ-IQ3_XXS",
+     "shard1": ista_shard1("GSQ-IQ3_XXS"),
+     "api": "qwen4-35b-a3b-gsq-iq3_xxs", "ctx": GGUF_CTX, "pack": "pack-GSQ-IQ3_XXS",
+     "est": {"ram_base_gb": 37.5, "vram_base_gb": 14.8, "kv_kb_per_token": 10.6},
+     "hf": ista_hf(ista_shard1("GSQ-IQ3_XXS"), 15_537_914_144,
+                   "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d")},
+    {"key": "GSQ-IQ3_S", "name": "Qwen4-35B-A3B GSQ-RCO IQ3_S", "meta": "Qwen4 - 38.4 GB - ISTA GSQ-RCO",
+     "label": "Qwen4-35B-A3B GSQ-RCO IQ3_S - 38.4 GB, ISTA mixed GGUF", "family": "qwen4-35b-a3b",
+     "path": r"G:\qwen\models\qwen4-gsq\GSQ-IQ3_S",
+     "shard1": ista_shard1("GSQ-IQ3_S"),
+     "api": "qwen4-35b-a3b-gsq-iq3_s", "ctx": GGUF_CTX, "pack": "pack-GSQ-IQ3_S",
+     "est": {"ram_base_gb": 38.6, "vram_base_gb": 14.8, "kv_kb_per_token": 10.6},
+     "hf": ista_hf(ista_shard1("GSQ-IQ3_S"), 16_613_949_728,
+                   "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e")},
 ]
 
 INSTALL_LOG = r"G:\qwen\logs\panel-install.log"
@@ -122,6 +212,14 @@ def cat(family, variant, build, size_gb, ram_gb, note, tags, install_family,
     return out
 
 
+def gsq_cat(build, size_gb, ram_gb, shard1_bytes, shard1_sha):
+    entry = cat("Qwen4", "ista", build, size_gb, ram_gb,
+                "ISTA GSQ-RCO mixed GGUF (2.75-3.5 bpw); shared Qwen4 ngram table; llama.cpp layout",
+                ["gguf", "gsq", "ista"], "qwen4-35b-a3b", "gguf", 1048576)
+    entry["hf"] = ista_hf(ista_shard1(build), shard1_bytes, shard1_sha)
+    return entry
+
+
 # Sizes are the decimal GB figures of setup.py MODELS, QWEN36_FILES, ORNITH_FILES,
 # inkling_fit.BUILDS, hy4_fit/hy4_gguf BUILDS, ling32_fit.FILE_GB and
 # qwen4_family's .strata / GGUF tables.  ram_gb is the table figure where one
@@ -148,6 +246,19 @@ CATALOG = [
     cat("Qwen4", "unsloth", "Q8_0", 60.0, 64.0,
         "Unsloth Q8_0 GGUF: reference-quality pick, largest and slowest",
         ["gguf", "unsloth", "quality"], "qwen4-35b-a3b", "gguf", 1048576),
+]
+
+# ISTA-DASLab's GSQ-RCO quants (repo ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF): shard 1 per
+# build plus the shared Q8 n-gram table, downloaded by the panel before Strata installs.
+CATALOG += [
+    gsq_cat("GSQ-IQ2_S", 35.15, 34.1, 13_386_391_840,
+            "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"),
+    gsq_cat("GSQ-Q2_K_XL", 36.22, 35.2, 14_462_927_136,
+            "a9664f034322c58aa2f2ccc39e7dc98e4b794ffcb835493eff1580a82b45071d"),
+    gsq_cat("GSQ-IQ3_XXS", 37.30, 36.3, 15_537_914_144,
+            "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"),
+    gsq_cat("GSQ-IQ3_S", 38.37, 37.4, 16_613_949_728,
+            "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"),
 ]
 
 _FLASH = [
@@ -307,6 +418,39 @@ def _whole(value, lo, hi):
     return n if lo <= n <= hi else None
 
 
+def _bool_value(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    v = str(value if value is not None else "").strip().lower()
+    if v in ("true", "on", "1", "yes"):
+        return True
+    if v in ("false", "off", "0", "no"):
+        return False
+    return None
+
+
+def _clean_abs_path(value):
+    """A user path kept as given: absolute, expanded, never a relative guess."""
+    v = str(value if value is not None else "").strip()
+    if not v or any(c in v for c in "\r\n\x00"):
+        return None
+    v = os.path.expandvars(os.path.expanduser(v))
+    if not os.path.isabs(v):
+        return None
+    return os.path.normpath(v)
+
+
+def _backend_url_for(settings):
+    """The local URL the helper probes: always loopback, never 0.0.0.0."""
+    try:
+        port = int(settings.get("basalt_port") or 8080)
+    except (TypeError, ValueError):
+        port = 8080
+    return "http://127.0.0.1:%d" % port
+
+
 def _clean_setting(key, value, model_key):
     if key == "kv":
         return value if value in ("int8", "q4_0") else None
@@ -334,16 +478,7 @@ def _clean_setting(key, value, model_key):
     if key == "theme":
         return value if value in ("dark", "light") else None
     if key == "mcp_enabled":
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, (int, float)) and value in (0, 1):
-            return bool(value)
-        v = str(value if value is not None else "").strip().lower()
-        if v in ("true", "on", "1", "yes"):
-            return True
-        if v in ("false", "off", "0", "no"):
-            return False
-        return None
+        return _bool_value(value)
     if key == "colab_quant":
         v = str(value if value is not None else "")
         return v if v in ("2.51", "3.05", "4.05") else None
@@ -363,6 +498,69 @@ def _clean_setting(key, value, model_key):
                 return None
             return v
         return v if re.match(r"^http://(127\.0\.0\.1|localhost):[0-9]{2,5}/v1$", v) else None
+    # --- Basalt backend settings -------------------------------------------
+    if key == "backend":
+        return value if value in ("basalt", "strata") else None
+    if key in ("basalt_app", "basalt_models"):
+        return _clean_abs_path(value)
+    if key == "basalt_exe":
+        v = str(value if value is not None else "").strip()
+        if not v or any(c in v for c in "\r\n\x00") or not v.lower().endswith(".exe"):
+            return None
+        if os.path.isabs(v):
+            return os.path.normpath(v)
+        if ".." in v.replace("/", "\\").split("\\"):
+            return None
+        return v
+    if key == "basalt_config":
+        v = _clean_abs_path(value)
+        return v if v and v.lower().endswith(".json") else None
+    if key == "basalt_pack":
+        v = str(value if value is not None else "").strip()
+        if not v:
+            return ""
+        return v if (os.path.basename(v) == v and v.lower().endswith(".basalt")) else None
+    if key == "backend_url":
+        v = str(value if value is not None else "").strip().rstrip("/")
+        return v if re.match(r"^http://(127\.0\.0\.1|localhost):[0-9]{2,5}$", v) else None
+    if key == "basalt_gpu":
+        v = str(value if value is not None else "").strip().lower()
+        if v == "all":
+            return "all"
+        return v if re.match(r"^[0-9]{1,2}(,[0-9]{1,2}){0,7}$", v) else None
+    if key == "basalt_ctx":
+        v = _whole(value, 8192, 262144)
+        return v if v in BASALT_CTX else None
+    if key == "basalt_kv":
+        return value if value in ("int8", "q4_0", "fp16") else None
+    if key == "basalt_vision":
+        return value if value in ("off", "dynamic") else None
+    if key == "basalt_relaxed":
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return None
+        return v if v in (0.0, 0.5) else None
+    if key == "basalt_resident":
+        return _bool_value(value)
+    if key == "basalt_vram_reserve":
+        return _whole(value, 256, 65536)
+    if key == "basalt_ple_io":
+        return value if value in ("direct", "ram") else None
+    if key == "basalt_ple_inflight":
+        return _whole(value, 1, 65536)
+    if key == "basalt_cache_disk":
+        return _whole(value, 0, 1048576)
+    if key == "basalt_idle_sleep":
+        return _whole(value, 0, 86400)
+    if key == "basalt_host":
+        v = str(value if value is not None else "").strip()
+        return v if re.match(r"^[A-Za-z0-9._:-]{1,64}$", v) else None
+    if key == "basalt_port":
+        return _whole(value, 1, 65535)
+    if key == "basalt_api_key":
+        v = str(value if value is not None else "").strip()
+        return v if len(v) <= 256 and not any(c in v for c in "\r\n\x00") else None
     return None
 
 
@@ -396,6 +594,614 @@ def save_settings(d):
         return False
 
 
+# --- Basalt backend ---------------------------------------------------------
+def resolved_basalt_exe(settings=None):
+    s = settings or load_settings()
+    exe = s.get("basalt_exe") or BASALT_EXE_REL
+    if not os.path.isabs(exe):
+        exe = os.path.join(s.get("basalt_app") or BASALT_APP, exe)
+    return os.path.normpath(os.path.abspath(exe))
+
+
+def _basalt_path_problems(settings):
+    """What is wrong with the four Basalt paths; empty when they all resolve."""
+    out = []
+    app = settings.get("basalt_app") or ""
+    models = settings.get("basalt_models") or ""
+    cfg = settings.get("basalt_config") or ""
+    exe = resolved_basalt_exe(settings)
+    if not app or not os.path.isdir(app):
+        out.append("basalt_app is not a folder: %s" % (app or "(empty)"))
+    if not exe or not os.path.isfile(exe):
+        out.append("basalt_exe is not a file: %s" % (exe or "(empty)"))
+    if not models or not os.path.isdir(models):
+        out.append("basalt_models is not a folder: %s" % (models or "(empty)"))
+    if not cfg or not os.path.isdir(os.path.dirname(cfg) or "."):
+        out.append("basalt_config folder is missing: %s" % (cfg or "(empty)"))
+    return out
+
+
+def _backend_headers(settings=None):
+    s = settings or load_settings()
+    key = str(s.get("basalt_api_key") or "")
+    if not key:
+        return {}
+    return {"Authorization": "Bearer " + key, "x-api-key": key}
+
+
+def _http_get_json(url, timeout=3.0, headers=None):
+    """(reachable, status, parsed).  A 4xx/5xx JSON answer is still reachable."""
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("Accept", "application/json")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            code = r.status
+    except urllib.error.HTTPError as e:
+        code = e.code
+        try:
+            raw = e.read()
+        except Exception:  # noqa: BLE001
+            raw = b""
+    except Exception:  # noqa: BLE001
+        return False, None, None
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        data = None
+    return True, code, data
+
+
+def backend_url():
+    return str(load_settings().get("backend_url") or ENGINE).rstrip("/")
+
+
+def configured_pack_path(settings=None):
+    """The model in basalt_config.json (relative paths are relative to the file)."""
+    s = settings or load_settings()
+    cfg = _read_json(s.get("basalt_config") or "")
+    if isinstance(cfg, dict):
+        models = cfg.get("models")
+        if isinstance(models, list) and models and isinstance(models[0], dict):
+            raw = models[0].get("model")
+            if isinstance(raw, str) and raw.strip():
+                p = os.path.expandvars(os.path.expanduser(raw.strip()))
+                if not os.path.isabs(p):
+                    p = os.path.join(os.path.dirname(s.get("basalt_config") or ""), p)
+                return os.path.normpath(os.path.abspath(p))
+    pack = str(s.get("basalt_pack") or "")
+    if pack:
+        return os.path.normpath(os.path.join(s.get("basalt_models") or BASALT_MODELS, pack))
+    return None
+
+
+def pack_expected_gib(name):
+    stem = os.path.basename(str(name or ""))
+    if stem.lower().endswith(".basalt"):
+        stem = stem[:-7]
+    up = stem.upper()
+    for known, gib, _note in BASALT_PACK_SIZES:
+        if up == known.upper() or up.endswith("-" + known.upper()):
+            return gib
+    return None
+
+
+def pack_info(path):
+    name = os.path.basename(str(path or ""))
+    info = {"name": name[:-7] if name.lower().endswith(".basalt") else name,
+            "file": name, "path": os.path.normpath(os.path.abspath(path or "")),
+            "size_gb": 0.0, "expected_gb": pack_expected_gib(name),
+            "complete": False}
+    try:
+        size = os.path.getsize(info["path"])
+        info["size_gb"] = round(size / 2**30, 2)
+        expected = info["expected_gb"]
+        info["complete"] = bool(size > 0 and (
+            expected is None or size >= expected * 2**30 * 0.97))
+    except OSError:
+        pass
+    return info
+
+
+def basalt_packs_payload():
+    s = load_settings()
+    folder = s.get("basalt_models") or BASALT_MODELS
+    configured = configured_pack_path(s)
+    configured_norm = os.path.normcase(os.path.abspath(configured)) if configured else None
+    packs = []
+    try:
+        names = sorted(os.listdir(folder), key=str.lower)
+    except OSError:
+        names = []
+    for name in names:
+        if not name.lower().endswith(".basalt"):
+            continue
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        info = pack_info(path)
+        info["configured"] = bool(configured_norm
+                                  and os.path.normcase(os.path.abspath(path)) == configured_norm)
+        packs.append(info)
+    packs.sort(key=lambda p: (not p["configured"], not p["complete"], p["name"].lower()))
+    return {"backend": s.get("backend", "basalt"), "models_dir": folder,
+            "configured": os.path.basename(configured) if configured else None,
+            "packs": packs}
+
+
+def resolve_pack(raw, settings=None):
+    """A pack named by the panel: a basename under basalt_models or an absolute file."""
+    s = settings or load_settings()
+    if not raw:
+        return None
+    name = os.path.basename(str(raw).strip())
+    if not name.lower().endswith(".basalt"):
+        return None
+    path = os.path.join(s.get("basalt_models") or BASALT_MODELS, name)
+    return os.path.normpath(os.path.abspath(path))
+
+
+def basalt_config_payload(settings, pack):
+    """The v2 config the server starts from: one model entry plus engine/server blocks."""
+    s = settings
+    relaxed = float(s.get("basalt_relaxed") or 0.0)
+    entry = {
+        "model": os.path.normpath(os.path.abspath(pack)),
+        "gpu": s.get("basalt_gpu") or "0",
+        "max-context": int(s.get("basalt_ctx") or 131072),
+        "kv": s.get("basalt_kv") or "int8",
+        "vision": s.get("basalt_vision") or "off",
+    }
+    # The engine refuses --relaxed-drafting 0 ("P must be in (0, 1]"), so off
+    # means the key is absent, not zero.
+    if relaxed > 0:
+        entry["relaxed-drafting"] = relaxed
+    return {
+        "version": 2,
+        "models": [entry],
+        "engine": {
+            "resident-experts": bool(s.get("basalt_resident", True)),
+            "vram-reserve-mib": int(s.get("basalt_vram_reserve") or 700),
+            "ple-io": s.get("basalt_ple_io") or "direct",
+            "ple-inflight": int(s.get("basalt_ple_inflight") or 256),
+            "conversation-cache-disk-mib": int(s.get("basalt_cache_disk") or 0),
+            "idle-sleep": int(s.get("basalt_idle_sleep") or 0),
+        },
+        "server": {
+            "host": s.get("basalt_host") or "127.0.0.1",
+            "port": int(s.get("basalt_port") or 8080),
+        },
+    }
+
+
+def validate_basalt_config(cfg):
+    """The checks in docs/configuration/index.md that the panel can make without the engine."""
+    bad = []
+    if not isinstance(cfg, dict):
+        return ["config is not an object"]
+    if cfg.get("version") != 2:
+        bad.append("version must be 2")
+    models = cfg.get("models")
+    if not isinstance(models, list) or not models or not isinstance(models[0], dict):
+        bad.append("models must list at least one entry")
+        models = []
+    engine = cfg.get("engine")
+    if not isinstance(engine, dict):
+        bad.append("engine must be an object")
+        engine = {}
+    server = cfg.get("server")
+    if not isinstance(server, dict):
+        bad.append("server must be an object")
+        server = {}
+    for section in (models, [engine], [server]):
+        for entry in section:
+            if isinstance(entry, dict) and any(
+                    re.sub(r"[^a-z]", "", str(k).lower()).startswith("apikey") for k in entry):
+                bad.append("api-key cannot be in a config file")
+    for i, entry in enumerate(models):
+        if not isinstance(entry, dict) or not str(entry.get("model") or "").strip():
+            bad.append("models[%d].model is required" % i)
+            continue
+        if entry.get("kv") not in (None, "int8", "q4_0", "fp16"):
+            bad.append("models[%d].kv is not int8/q4_0/fp16" % i)
+        ctx = entry.get("max-context")
+        if ctx is not None and (not isinstance(ctx, int) or isinstance(ctx, bool)
+                                or not 8192 <= ctx <= 262144):
+            bad.append("models[%d].max-context is 8192..262144" % i)
+        rel = entry.get("relaxed-drafting")
+        if rel is not None and (not isinstance(rel, (int, float)) or isinstance(rel, bool)
+                                or not 0 < float(rel) <= 1):
+            bad.append("models[%d].relaxed-drafting is >0..1" % i)
+        if entry.get("gpu") is not None and not isinstance(entry.get("gpu"), str):
+            bad.append("models[%d].gpu must be a string" % i)
+        if entry.get("vision") not in (None, "off", "dynamic"):
+            bad.append("models[%d].vision is off/dynamic" % i)
+    if "vram-reserve-mib" in engine:
+        v = engine["vram-reserve-mib"]
+        if not isinstance(v, int) or isinstance(v, bool) or v < 256:
+            bad.append("engine.vram-reserve-mib is at least 256 on Windows")
+    if "ple-inflight" in engine:
+        v = engine["ple-inflight"]
+        if not isinstance(v, int) or isinstance(v, bool) or v < 1:
+            bad.append("engine.ple-inflight is at least 1")
+    if engine.get("ple-io") not in (None, "direct", "ram"):
+        bad.append("engine.ple-io is direct/ram")
+    for key in ("conversation-cache-disk-mib", "idle-sleep", "max-context"):
+        if key in engine:
+            v = engine[key]
+            if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                bad.append("engine.%s must be a whole number >= 0" % key)
+    if server.get("host") is not None and not isinstance(server.get("host"), str):
+        bad.append("server.host must be a string")
+    port = server.get("port")
+    if port is not None and (not isinstance(port, int) or isinstance(port, bool)
+                             or not 1 <= port <= 65535):
+        bad.append("server.port is 1..65535")
+    return bad
+
+
+def write_basalt_config(path, cfg):
+    bad = validate_basalt_config(cfg)
+    if bad:
+        raise ValueError("; ".join(bad))
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".panel.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def merge_basalt_fields(out, body):
+    """Validate the engine-settings fields in a POST body into a settings dict."""
+    for key in BASALT_SETTING_KEYS:
+        if key not in body:
+            continue
+        val = _clean_setting(key, body[key], out.get("default_model"))
+        if val is None:
+            raise ValueError("invalid " + key)
+        out[key] = val
+    if "basalt_ctx" not in body and body.get("context") is not None:
+        val = _clean_setting("basalt_ctx", body.get("context"), out.get("default_model"))
+        if val is None:
+            raise ValueError("invalid context")
+        out["basalt_ctx"] = val
+    if "backend_url" in body:
+        val = _clean_setting("backend_url", body["backend_url"], out.get("default_model"))
+        if val is None:
+            raise ValueError("invalid backend_url")
+        out["backend_url"] = val
+    elif "basalt_host" in body or "basalt_port" in body:
+        out["backend_url"] = _backend_url_for(out)
+    return out
+
+
+def backend_health(settings=None):
+    """Basalt's /health, with load.percent and load.gib filled from /metrics when absent."""
+    s = settings or load_settings()
+    url = str(s.get("backend_url") or ENGINE).rstrip("/")
+    headers = _backend_headers(s)
+    ok, code, raw = _http_get_json(url + "/health", 2.5, headers)
+    if not ok:
+        return None
+    out = dict(raw) if isinstance(raw, dict) else {"raw": raw}
+    load = out.get("load") if isinstance(out.get("load"), dict) else {}
+    percent = out.get("percent", load.get("percent"))
+    gib = load.get("gib")
+    if gib is None or percent is None:
+        mok, _mcode, metrics = _http_get_json(url + "/metrics", 2.5, headers)
+        ml = (metrics or {}).get("live") if mok and isinstance(metrics, dict) else {}
+        mload = ml.get("load") if isinstance(ml, dict) and isinstance(ml.get("load"), dict) else {}
+        if gib is None:
+            gib = mload.get("gib")
+        if percent is None:
+            percent = mload.get("percent")
+    out["percent"] = percent
+    out["gib"] = gib
+    out["load"] = {"percent": percent, "gib": gib}
+    out["http_status"] = code
+    return out
+
+
+def backend_up(settings=None):
+    s = settings or load_settings()
+    url = str(s.get("backend_url") or ENGINE).rstrip("/")
+    headers = _backend_headers(s)
+    ok, _code, _data = _http_get_json(url + "/v1/models", 1.5, headers)
+    if ok:
+        return True
+    ok, _code, _data = _http_get_json(url + "/health", 1.5, headers)
+    return bool(ok)
+
+
+def backend_status_payload():
+    s = load_settings()
+    url = str(s.get("backend_url") or ENGINE).rstrip("/")
+    headers = _backend_headers(s)
+    health = backend_health(s)
+    ok, _code, models_raw = _http_get_json(url + "/v1/models", 2.5, headers)
+    models = []
+    if ok and isinstance(models_raw, dict):
+        for m in models_raw.get("data") or []:
+            if not isinstance(m, dict):
+                continue
+            status = m.get("status")
+            if isinstance(status, dict):
+                status = status.get("value")
+            meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+            models.append({"id": m.get("id"), "status": status,
+                           "context": m.get("context_length") or meta.get("n_ctx") or 0})
+    pack_path = configured_pack_path(s)
+    pack = pack_info(pack_path) if pack_path else None
+    problems = _basalt_path_problems(s)
+    dirs = {"app": s.get("basalt_app"), "exe": resolved_basalt_exe(s),
+            "models": s.get("basalt_models"), "config": s.get("basalt_config"),
+            "log": BASALT_LOG, "pack": pack_path}
+    for key, path in list(dirs.items()):
+        if not path:
+            continue
+        if key in ("models", "app"):
+            dirs[key + "_exists"] = os.path.isdir(path)
+        elif key == "config":
+            dirs[key + "_exists"] = os.path.isfile(path)
+        else:
+            dirs[key + "_exists"] = os.path.isfile(path)
+    return {"backend": s.get("backend", "basalt"), "up": bool(health is not None or ok),
+            "url": url, "health": health, "models": models,
+            "model_ids": [m.get("id") for m in models if m.get("id")], "pack": pack,
+            "dirs": dirs, "problems": problems,
+            "server": {"host": s.get("basalt_host"), "port": s.get("basalt_port")},
+            "log": BASALT_LOG, "log_exists": os.path.isfile(BASALT_LOG)}
+
+
+def basalt_logs_payload(n=200):
+    text = tail_lines(BASALT_LOG, n)
+    return {"path": BASALT_LOG, "exists": text is not None,
+            "lines": len(text.splitlines()) if text else 0, "log": text or ""}
+
+
+def basalt_start_payload(body):
+    s = load_settings()
+    url = str(s.get("backend_url") or ENGINE).rstrip("/")
+    if backend_up(s):
+        return {"error": "backend-running",
+                "detail": "Basalt already answers at %s" % url}, 409
+    try:
+        s = merge_basalt_fields(s, body)
+    except ValueError as e:
+        return {"error": str(e)}, 400
+    if str(s.get("basalt_host") or "") in ("0.0.0.0", "::") and not str(s.get("basalt_api_key") or ""):
+        return {"error": "api-key-required",
+                "detail": "0.0.0.0 serves the network; set an API key first"}, 400
+    raw_pack = body.get("pack")
+    pack = resolve_pack(raw_pack, s) if raw_pack else configured_pack_path(s)
+    if raw_pack and not pack:
+        return {"error": "invalid-pack", "detail": "pack must be a .basalt file name"}, 400
+    if not pack or not os.path.isfile(pack):
+        return {"error": "pack-missing",
+                "detail": "no .basalt pack in %s" % s.get("basalt_models")}, 409
+    info = pack_info(pack)
+    if info["size_gb"] <= 0:
+        return {"error": "pack-missing", "detail": "pack is empty"}, 409
+    if not info["complete"]:
+        return {"error": "pack-incomplete", "pack": info["name"],
+                "size_gb": info["size_gb"], "expected_gb": info["expected_gb"],
+                "detail": "the pack is still downloading"}, 409
+    exe = resolved_basalt_exe(s)
+    if not os.path.isfile(exe):
+        return {"error": "basalt-missing", "detail": exe}, 409
+    problems = _basalt_path_problems(s)
+    if problems:
+        return {"error": "basalt-paths", "problems": problems}, 409
+    # The panel fields are the source of truth for the config it starts from.
+    s["basalt_pack"] = os.path.basename(pack)
+    s["backend_url"] = _backend_url_for(s)
+    if not save_settings(s):
+        return {"error": "could not save settings.json"}, 500
+    try:
+        write_basalt_config(s["basalt_config"], basalt_config_payload(s, pack))
+    except (OSError, ValueError) as e:
+        return {"error": "config-write-failed", "detail": str(e)}, 500
+    cmd = ["cmd", "/c", exe, "serve", "--config", s["basalt_config"]]
+    _py = os.environ.get("BASALT_PYTHON") or r"C:\Python314\python.exe"
+    if os.path.isfile(_py):
+        cmd += ["--python", _py]
+    key = str(s.get("basalt_api_key") or "")
+    if key:
+        cmd += ["--api-key", key]
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        os.makedirs(os.path.dirname(BASALT_LOG), exist_ok=True)
+        with open(BASALT_LOG, "ab") as out:
+            out.write(("\n=== basalt start %s pack=%s ctx=%s ===\n"
+                       % (time.strftime("%Y-%m-%d %H:%M:%S"), os.path.basename(pack),
+                          s["basalt_ctx"])).encode())
+            out.flush()
+            child_env = os.environ.copy()
+            for _k in ("PYTHONHOME", "PYTHONPATH", "PYTHONNOUSERSITE", "PYTHONSTARTUP"):
+                child_env.pop(_k, None)
+            _py = shutil.which("python") or ""
+            if _py:
+                child_env["PATH"] = os.path.dirname(_py) + os.pathsep + child_env.get("PATH", "")
+            p = subprocess.Popen(cmd, cwd=s["basalt_app"], stdout=out,
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                 creationflags=flags, env=child_env)
+    except Exception as e:  # noqa: BLE001
+        return {"error": "spawn-failed", "detail": str(e)}, 500
+    return {"started": True, "pid": p.pid, "pack": os.path.basename(pack),
+            "context": s["basalt_ctx"], "url": url, "config": s["basalt_config"],
+            "log": BASALT_LOG}, 202
+
+
+def basalt_stop():
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    task_rc = None
+    try:
+        p = subprocess.run(["taskkill", "/IM", "basalt.exe", "/F"],
+                           capture_output=True, text=True, timeout=20,
+                           creationflags=flags, stdin=subprocess.DEVNULL)
+        task_rc = p.returncode
+    except Exception:  # noqa: BLE001
+        pass
+    ps = ('Get-CimInstance Win32_Process | Where-Object { '
+          "$_.CommandLine -like '*serve.server*' -and $_.Name -match '^python' } | "
+          'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; '
+          '$_.ProcessId }')
+    killed = []
+    python_rc = None
+    try:
+        p = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                           capture_output=True, text=True, timeout=25,
+                           creationflags=flags, stdin=subprocess.DEVNULL)
+        python_rc = p.returncode
+        killed = [int(x) for x in (p.stdout or "").split() if x.isdigit()]
+    except Exception:  # noqa: BLE001
+        pass
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        try:
+            if not backend_up(load_settings()):
+                break
+        except Exception:
+            break
+        time.sleep(0.5)
+    return {"stopped": True, "taskkill_rc": task_rc, "python_rc": python_rc,
+            "python_killed": killed}
+
+
+def basalt_apply_panel(body, select=False):
+    """Persist panel fields and write basalt_config.json, only while Basalt is stopped."""
+    s = load_settings()
+    if backend_up(s):
+        return {"error": "backend-running",
+                "detail": "stop Basalt before writing basalt_config.json"}, 409
+    try:
+        s = merge_basalt_fields(s, body)
+    except ValueError as e:
+        return {"error": str(e)}, 400
+    if str(s.get("basalt_host") or "") in ("0.0.0.0", "::") and not str(s.get("basalt_api_key") or ""):
+        return {"error": "api-key-required",
+                "detail": "0.0.0.0 serves the network; set an API key first"}, 400
+    raw = body.get("pack")
+    if raw:
+        pack = resolve_pack(raw, s)
+        if not pack:
+            return {"error": "invalid-pack"}, 400
+    else:
+        pack = configured_pack_path(s)
+    if not pack or not os.path.isfile(pack):
+        try:
+            names = sorted(n for n in os.listdir(s.get("basalt_models") or "")
+                           if n.lower().endswith(".basalt"))
+        except OSError:
+            names = []
+        pack = resolve_pack(names[0], s) if names else None
+    if not pack or not os.path.isfile(pack):
+        return {"error": "pack-missing",
+                "detail": "no .basalt pack in %s" % s.get("basalt_models")}, 409
+    s["basalt_pack"] = os.path.basename(pack)
+    s["backend_url"] = _backend_url_for(s)
+    if not save_settings(s):
+        return {"error": "could not save settings.json"}, 500
+    try:
+        write_basalt_config(s["basalt_config"], basalt_config_payload(s, pack))
+    except (OSError, ValueError) as e:
+        return {"error": "config-write-failed", "detail": str(e)}, 500
+    return {"ok": True, "selected": bool(raw) if select else False,
+            "pack": os.path.basename(pack), "config": s["basalt_config"],
+            "settings": s}, 200
+
+
+def basalt_agent_model():
+    """Point agentd at the served Basalt model.  agentd takes basalt/<id> or strata/<id>."""
+    if not mcp_enabled():
+        return {"error": "mcp-disabled"}, 503
+    if not agentd_installed():
+        return {"error": "agentd-not-installed"}, 503
+    st = engine_status()
+    model_id = st.get("model_id") if st.get("serving") else None
+    if not model_id:
+        return {"error": "engine-not-running"}, 409
+    attempts = ["basalt/" + str(model_id), str(model_id), "strata/" + str(model_id)]
+    last = None
+    for name in attempts:
+        try:
+            code, data, _ctype = mcp_http("POST", "/config",
+                                          json.dumps({"model": name}).encode(),
+                                          timeout=15)
+        except McpUnavailable as e:
+            return {"error": e.code}, 503
+        if 200 <= code < 300:
+            try:
+                payload = json.loads(data.decode("utf-8", "replace"))
+            except ValueError:
+                payload = {}
+            return {"ok": True, "model": name, "daemon": payload,
+                    "note": "agentd names the local provider basalt/<id>"}, 200
+        last = (code, data)
+    detail = ""
+    if last:
+        try:
+            detail = json.loads(last[1].decode("utf-8", "replace")).get("error", "")
+        except ValueError:
+            detail = ""
+    return {"error": "daemon-rejected-model", "model": model_id,
+            "detail": detail}, 400
+
+
+def opencode_basalt_sync():
+    """Write/update the basalt provider in opencode.json and make it the default model."""
+    st = engine_status()
+    model_id = st.get("model_id") if st.get("serving") else None
+    if not model_id:
+        return {"error": "engine-not-running",
+                "detail": "start Basalt and wait for /v1/models"}, 409
+    s = load_settings()
+    try:
+        with open(OPENCODE, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            raise ValueError("not a JSON object")
+    except (OSError, ValueError) as e:
+        return {"error": "opencode-unreadable", "detail": str(e)}, 400
+    backup = OPENCODE + ".bak-basalt"
+    try:
+        if os.path.isfile(OPENCODE):
+            shutil.copyfile(OPENCODE, backup)
+    except OSError as e:
+        return {"error": "backup-failed", "detail": str(e)}, 500
+    prov = cfg.get("provider")
+    if not isinstance(prov, dict):
+        prov = {}
+        cfg["provider"] = prov
+    options = {"baseURL": backend_url() + "/v1"}
+    key = str(s.get("basalt_api_key") or "")
+    if key:
+        options["apiKey"] = key
+    ctx = st.get("context") or int(s.get("basalt_ctx") or 131072)
+    entry = {"npm": "@ai-sdk/openai-compatible", "name": "Basalt (local)",
+             "options": options,
+             "models": {str(model_id): {"name": str(model_id), "tool_call": True,
+                                       "reasoning": True,
+                                       "limit": {"context": int(ctx), "output": 16384}}}}
+    prov["basalt"] = entry
+    cfg["model"] = "basalt/" + str(model_id)
+    try:
+        os.makedirs(os.path.dirname(OPENCODE), exist_ok=True)
+        tmp = OPENCODE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, OPENCODE)
+    except OSError as e:
+        return {"error": "opencode-write-failed", "detail": str(e)}, 500
+    return {"ok": True, "model": cfg["model"], "id": model_id,
+            "baseURL": options["baseURL"], "backup": backup,
+            "config": OPENCODE, "provider": entry}, 200
+
+
 def strata_version():
     try:
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -409,9 +1215,19 @@ def strata_version():
         return "unknown"
 
 
+def basalt_version():
+    s = load_settings()
+    app = os.path.basename(str(s.get("basalt_app") or BASALT_APP).rstrip("\\/"))
+    m = re.search(r"basalt-v([0-9][0-9.]*)", app)
+    return m.group(1) if m else "unknown"
+
+
 def version_info():
-    return {"panel": "1.1", "python": sys.version.split()[0],
-            "strata": strata_version(), "port": PORT, "engine": 8080}
+    s = load_settings()
+    port = 8080 if s.get("backend") == "strata" else (s.get("basalt_port") or 8080)
+    return {"panel": "1.2", "python": sys.version.split()[0],
+            "strata": strata_version(), "basalt": basalt_version(),
+            "backend": s.get("backend"), "port": PORT, "engine": port}
 
 
 def autostart_state():
@@ -444,15 +1260,33 @@ def apply_autostart(on):
     return True, ""
 
 
+def _model_state(row):
+    if not isinstance(row, dict):
+        return ""
+    status = row.get("status")
+    if isinstance(status, dict):
+        status = status.get("value")
+    return str(status or "")
+
+
 def engine_status():
+    url = backend_url()
     try:
-        with urllib.request.urlopen(ENGINE + "/v1/models", timeout=3) as r:
+        req = urllib.request.Request(url + "/v1/models", method="GET")
+        req.add_header("Accept", "application/json")
+        for k, v in _backend_headers().items():
+            req.add_header(k, v)
+        with urllib.request.urlopen(req, timeout=3) as r:
             d = json.load(r)
-        m = (d.get("data") or [{}])[0]
+        rows = d.get("data") or []
+        loaded = [m for m in rows if _model_state(m) == "loaded"]
+        m = (loaded or rows or [{}])[0]
+        meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
         return {"serving": True, "model_id": m.get("id"),
-                "context": m.get("context_length") or 0}
+                "context": m.get("context_length") or meta.get("n_ctx") or 0,
+                "engine": str(m.get("owned_by") or "") or None}
     except Exception:
-        return {"serving": False, "model_id": None, "context": 0}
+        return {"serving": False, "model_id": None, "context": 0, "engine": None}
 
 
 def sys_mem():
@@ -567,16 +1401,154 @@ def _gb(v):
     return ("%.1f" % float(v)).rstrip("0").rstrip(".")
 
 
-def install_line(entry):
-    return ('"%s" install --family %s --model %s --data-dir "%s" '
+def install_line(entry, folder=None):
+    extra = (' --gguf-dir "%s"' % folder) if folder else ""
+    return ('"%s" install --family %s --model %s%s --data-dir "%s" '
             "--vision no --mtp off --drafter off --yes --no-start"
-            % (STRATA, entry["install_family"], entry["install_model"], DATA))
+            % (STRATA, entry["install_family"], entry["install_model"], extra, DATA))
 
 
-def install_argv(entry):
-    return ["cmd", "/c", STRATA, "install", "--family", entry["install_family"],
-            "--model", entry["install_model"], "--data-dir", DATA, "--vision", "no",
-            "--mtp", "off", "--drafter", "off", "--yes", "--no-start"]
+def install_argv(entry, folder=None):
+    args = ["cmd", "/c", STRATA, "install", "--family", entry["install_family"],
+            "--model", entry["install_model"]]
+    if folder:
+        args += ["--gguf-dir", folder]
+    return args + ["--data-dir", DATA, "--vision", "no",
+                   "--mtp", "off", "--drafter", "off", "--yes", "--no-start"]
+
+
+def hf_dir(entry):
+    """The model folder of a catalog or MODELS entry that carries "hf"."""
+    if entry.get("install_model"):
+        return os.path.join(GSQ_DIR, entry["install_model"])
+    return entry.get("path") or ""
+
+
+def hf_installed(entry):
+    """True once the entry's shard 1 file is on disk (the install's other files follow it)."""
+    files = ((entry.get("hf") or {}).get("files") or [])
+    first = next((f for f in files if f.get("role") == "shard1"), None)
+    folder = hf_dir(entry)
+    return bool(first and folder and os.path.isfile(os.path.join(folder, os.path.basename(first["path"]))))
+
+
+def hf_plan(entry):
+    """The download plan of an entry with "hf": one item per Hugging Face file (no network)."""
+    hf = entry.get("hf") or {}
+    folder = hf_dir(entry)
+    plan = []
+    for f in hf.get("files") or []:
+        path = str(f.get("path") or "")
+        name = os.path.basename(path)
+        if f.get("role") == "shard2":
+            local = os.path.join(GSQ_SHARED, name)
+            link = os.path.join(folder, name)
+        else:
+            local = os.path.join(folder, name)
+            link = None
+        plan.append({"role": f.get("role"), "name": name, "path": path,
+                     "url": "https://huggingface.co/%s/resolve/%s/%s"
+                            % (hf.get("repo"), urllib.parse.quote(str(hf.get("revision") or "main")),
+                               urllib.parse.quote(path)),
+                     "local": local, "link": link, "size": int(f.get("size") or 0),
+                     "sha256": str(f.get("sha256") or "")})
+    return plan
+
+
+def hf_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def hf_note(out, name, pct):
+    out.write(("downloading %s %d%%\n" % (name, pct)).encode())
+    out.flush()
+
+
+def hf_download_file(item, out):
+    """One file with a range resume, then the pinned size and sha256 checked (raises on mismatch)."""
+    dst, part = item["local"], item["local"] + ".part"
+    size, sha = item["size"], item["sha256"]
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if (os.path.isfile(dst) and (not size or os.path.getsize(dst) == size)
+            and (not sha or hf_sha256(dst) == sha)):
+        hf_note(out, item["name"], 100)
+        return
+    pos = os.path.getsize(part) if os.path.isfile(part) else 0
+    if size and pos > size:
+        os.remove(part)
+        pos = 0
+    req = urllib.request.Request(item["url"])
+    req.add_header("User-Agent", "BoDsAiPaNeL/1.0")
+    if pos:
+        req.add_header("Range", "bytes=%d-" % pos)
+    try:
+        resp = urllib.request.urlopen(req, timeout=60)
+    except urllib.error.HTTPError as e:
+        if e.code != 416 or not pos:
+            raise
+        os.remove(part)
+        pos = 0
+        req = urllib.request.Request(item["url"])
+        req.add_header("User-Agent", "BoDsAiPaNeL/1.0")
+        resp = urllib.request.urlopen(req, timeout=60)
+    with resp:
+        mode = "ab" if pos and getattr(resp, "status", 200) == 206 else "wb"
+        if mode == "wb":
+            pos = 0
+        total = size or pos + int(resp.headers.get("Content-Length") or 0)
+        last = -1
+        with open(part, mode) as f:
+            while True:
+                chunk = resp.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                pos += len(chunk)
+                pct = min(100, int(pos * 100 / total)) if total else 0
+                if pct >= last + 2 or pct == 100:
+                    hf_note(out, item["name"], pct)
+                    last = pct
+    got = os.path.getsize(part)
+    if size and got != size:
+        raise RuntimeError("%s is %d bytes, not the %d it should be" % (item["name"], got, size))
+    if sha and hf_sha256(part) != sha:
+        raise RuntimeError("%s failed its sha256 check" % item["name"])
+    os.replace(part, dst)
+    hf_note(out, item["name"], 100)
+
+
+def hf_link(src, dst, out):
+    """The shared n-gram table beside the build: a hardlink when the volume makes one, else a copy."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.isfile(dst):
+        try:
+            if os.path.samefile(src, dst):
+                return
+        except OSError:
+            pass
+        if os.path.getsize(dst) == os.path.getsize(src):
+            return
+        os.remove(dst)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+
+
+def hf_download(entry, out):
+    """Download every file of an "hf" entry and link the shared table into the build folder."""
+    plan = hf_plan(entry)
+    for item in plan:
+        hf_download_file(item, out)
+    for item in plan:
+        if item.get("link"):
+            hf_link(item["local"], item["link"], out)
+    out.write(("downloaded %d file(s) for %s\n" % (len(plan), entry["build"])).encode())
+    out.flush()
 
 
 def find_catalog(family, build):
@@ -600,16 +1572,19 @@ def install_tail(n=1500):
 
 def run_install(entry):
     rc = -1
+    folder = hf_dir(entry) if entry.get("hf") else None
     try:
         os.makedirs(os.path.dirname(INSTALL_LOG), exist_ok=True)
         with open(INSTALL_LOG, "ab") as out:
             out.write(("\n=== install %s / %s at %s ===\n"
                        % (entry["family"], entry["build"],
                           time.strftime("%Y-%m-%d %H:%M:%S"))).encode())
-            out.write((install_line(entry) + "\n").encode())
+            if entry.get("hf"):
+                hf_download(entry, out)
+            out.write((install_line(entry, folder) + "\n").encode())
             out.flush()
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            p = subprocess.Popen(install_argv(entry), stdout=out,
+            p = subprocess.Popen(install_argv(entry, folder), stdout=out,
                                  stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL, creationflags=flags)
             rc = p.wait()
@@ -633,6 +1608,8 @@ def catalog_payload():
         disk_gb = round(entry["size_gb"]
                         * (GGUF_DISK_FACTOR if entry["format"] == "gguf" else 1.0), 1)
         installed = (entry["family"], entry["build"]) in INSTALLED_CATALOG
+        if not installed and entry.get("hf"):
+            installed = hf_installed(entry)
         if installed:
             fit = "installed"
             recommended = True
@@ -665,7 +1642,7 @@ def catalog_payload():
         item = dict(entry)
         item.update({"disk_gb": disk_gb, "fit": fit, "recommended": recommended,
                      "reason": reason, "installed": installed,
-                     "install_cmd": install_line(entry)})
+                     "install_cmd": install_line(entry, hf_dir(entry) if entry.get("hf") else None)})
         models.append(item)
     rank = {"installed": 0, "ok": 0, "tight": 0, "needs-disk": 1, "needs-ram": 2}
     models.sort(key=lambda m: (0 if m["recommended"] else 1,
@@ -677,6 +1654,7 @@ def catalog_payload():
     return {"ram_total_gb": mem.get("ram_total_gb") or 0.0,
             "vram_total_mb": gpu.get("vram_total_mb") or 0,
             "disk_free_gb": free, "ram_limit_gb": RAM_FIT_LIMIT_GB,
+            "basalt_packs": BASALT_OFFERS, "basalt_link": BASALT_HF,
             "families": [{"name": k, "count": counts[k]} for k in sorted(counts)],
             "models": models}
 
@@ -746,30 +1724,46 @@ def opencode_status():
             cfg = json.load(f)
     except (OSError, ValueError) as e:
         return {"ok": False, "provider_found": False, "models": [],
-                "expected": EXPECTED_MODELS, "missing": list(EXPECTED_MODELS), "error": str(e)}
+                "expected": EXPECTED_MODELS, "missing": list(EXPECTED_MODELS),
+                "basalt_provider": False, "basalt_models": [], "error": str(e)}
     prov = cfg.get("provider") or {}
     strata = prov.get("strata") or {}
+    basalt = prov.get("basalt") or {}
     ids = list((strata.get("models") or {}).keys())
+    bids = list((basalt.get("models") or {}).keys())
     missing = [x for x in EXPECTED_MODELS if x not in ids]
     return {"ok": True, "provider_found": "strata" in prov, "models": ids,
+            "basalt_provider": "basalt" in prov, "basalt_models": bids,
+            "default_model": cfg.get("model"),
+            "basalt_base_url": (basalt.get("options") or {}).get("baseURL"),
             "expected": EXPECTED_MODELS, "missing": missing}
 
 
 def run_bench(prompt, max_tokens):
+    url = backend_url()
+    headers = _backend_headers()
     try:
-        with urllib.request.urlopen(ENGINE + "/v1/models", timeout=4) as r:
+        req = urllib.request.Request(url + "/v1/models", method="GET")
+        for k, v in headers.items():
+            req.add_header(k, v)
+        with urllib.request.urlopen(req, timeout=4) as r:
             md = json.load(r)
-        model = ((md.get("data") or [{}])[0]).get("id")
+        rows = md.get("data") or [{}]
+        loaded = [m for m in rows if _model_state(m) == "loaded"]
+        model = (loaded or rows or [{}])[0].get("id")
         if not model:
             return {"error": "engine returned no model"}, 502
     except Exception:  # noqa: BLE001
         return {"error": "engine-not-running"}, 503
+    effort = "none" if load_settings().get("backend") == "basalt" else "off"
     payload = json.dumps({"model": model,
                           "messages": [{"role": "user", "content": prompt}],
                           "max_tokens": max_tokens, "temperature": 0.7,
-                          "reasoning_effort": "off"}).encode()
-    req = urllib.request.Request(ENGINE + "/v1/chat/completions", data=payload, method="POST")
+                          "reasoning_effort": effort}).encode()
+    req = urllib.request.Request(url + "/v1/chat/completions", data=payload, method="POST")
     req.add_header("Content-Type", "application/json")
+    for k, v in headers.items():
+        req.add_header(k, v)
     t0 = time.time()
     try:
         with urllib.request.urlopen(req, timeout=900) as r:
@@ -1661,8 +2655,16 @@ PANEL = r"""<!doctype html>
         <button class="btn primary" id="crash-restart" type="button">Restart</button>
       </div>
     </div>
+    <div class="card" id="backendbar" style="margin-bottom:16px">
+      <div class="cardhead" style="margin-bottom:10px"><span>Backend</span><span class="badge" id="backend-badge" data-s="ok">basalt</span></div>
+      <div class="seg" id="backend-seg">
+        <button type="button" data-backend="basalt" aria-pressed="true">Basalt (default)</button>
+        <button type="button" data-backend="strata" aria-pressed="false">Strata (fallback)</button>
+      </div>
+      <p class="estnote" id="backend-note">Basalt is the default backend: Blackwell-only, runs a .basalt pack. Strata stays available as the fallback.</p>
+    </div>
     <div class="grid">
-      <div class="card">
+      <div class="card" id="strata-card">
         <div class="cardhead">
           <span>Model <span id="modelcount" class="muted" style="font-weight:400;text-transform:none"></span> <button class="btn" id="restore-models" type="button" hidden>Restore deleted</button></span>
           <span class="presetbar">
@@ -1702,6 +2704,32 @@ PANEL = r"""<!doctype html>
         <details id="logwrap" hidden><summary>Start log</summary><pre id="tail"></pre></details>
       </div>
 
+      <div class="card" id="basalt-card" hidden>
+        <div class="cardhead">
+          <span>Basalt packs <span id="bpackcount" class="muted" style="font-weight:400;text-transform:none"></span></span>
+          <button class="btn" id="bpack-refresh" type="button">Refresh</button>
+        </div>
+        <div class="models" id="bpacks"></div>
+        <div class="cardhead" style="margin-top:20px"><span>Context window</span><span id="bctxmax"></span></div>
+        <div class="seg" id="bctx"></div>
+        <div class="est">
+          <div class="echip"><span>Pack</span><b id="b-est-size">&ndash;</b></div>
+          <div class="echip"><span>Status</span><b id="b-est-status">&ndash;</b></div>
+          <div class="echip"><span>Context</span><b id="b-est-ctx">&ndash;</b></div>
+          <span class="efit" id="b-est-fit" data-s="ok">&ndash;</span>
+        </div>
+        <p class="estnote">Basalt is Blackwell-only (RTX 50 series) and needs a .basalt pack. Loading progress shows on Monitor. Config: <code id="b-config-path">G:\qwen\basalt\basalt_config.json</code></p>
+        <div class="actions">
+          <button class="btn primary" id="bstart" type="button">Start model</button>
+          <button class="btn" id="bstop" type="button">Stop model</button>
+          <button class="btn" id="brestart" type="button" title="Stop and start Basalt with the selected pack/context">Restart with pack</button>
+          <button class="btn" id="bsavecfg" type="button" title="Write this pack and the engine settings to basalt_config.json">Save config</button>
+          <button class="btn" id="blog-btn" type="button">Show log</button>
+          <span class="status" id="bstatus">Checking&hellip;</span>
+        </div>
+        <details id="blogwrap" hidden><summary>Basalt log</summary><pre id="blog"></pre></details>
+      </div>
+
       <div>
         <div class="card" style="margin-bottom:16px">
           <div class="cardhead"><span>System RAM</span><span id="rampct"></span></div>
@@ -1713,11 +2741,48 @@ PANEL = r"""<!doctype html>
           <div class="bar"><div id="vrambar"></div></div>
           <div class="kv" id="gpukv"></div>
         </div>
-        <div class="card hint">
+        <div class="card hint" id="side-hint">
           <p><b>Nothing runs until you press Start.</b> Stop unloads the model and frees the RAM.
           The model API stays at <code>127.0.0.1:8080/v1</code>.</p>
           <p>Helper: <code>127.0.0.1:8099</code></p>
         </div>
+      </div>
+    </div>
+
+    <div class="card" id="basalt-engine-card" style="margin-top:16px" hidden>
+      <div class="cardhead"><span>Engine settings</span><span class="badge" id="bcfg-badge" data-s="idle">basalt</span></div>
+      <div class="advgrid" style="margin-top:0">
+        <label class="fld">GPU<input id="bcfg-gpu" type="text" value="0" autocomplete="off" title="nvidia-smi numbers: 0, 0,1 or all"></label>
+        <label class="fld">Max context
+          <select id="bcfg-ctx"><option value="65536">65536</option><option value="131072">131072</option><option value="262144">262144</option></select>
+        </label>
+        <label class="fld">KV
+          <select id="bcfg-kv"><option value="int8">int8</option><option value="q4_0">q4_0</option><option value="fp16">fp16</option></select>
+        </label>
+        <label class="fld">Vision
+          <select id="bcfg-vision"><option value="off">off</option><option value="dynamic">dynamic</option></select>
+        </label>
+        <label class="fld">Relaxed drafting
+          <select id="bcfg-relaxed"><option value="0">0 - off (exact)</option><option value="0.5">0.5 - lossy</option></select>
+        </label>
+        <label class="fld">Resident experts
+          <select id="bcfg-resident"><option value="true">on</option><option value="false">off</option></select>
+        </label>
+        <label class="fld">VRAM reserve (MiB)<input id="bcfg-vram" type="number" min="256" max="65536" step="64" value="700"></label>
+        <label class="fld">PLE I/O
+          <select id="bcfg-ple-io"><option value="direct">direct</option><option value="ram">ram</option></select>
+        </label>
+        <label class="fld">PLE in-flight<input id="bcfg-ple-inflight" type="number" min="1" max="65536" value="256"></label>
+        <label class="fld">Conversation cache disk (MiB)<input id="bcfg-cache-disk" type="number" min="0" max="1048576" step="1024" value="0"></label>
+        <label class="fld">Idle sleep (s, 0 = off)<input id="bcfg-idle-sleep" type="number" min="0" max="86400" step="30" value="0"></label>
+        <label class="fld">Host<input id="bcfg-host" type="text" value="127.0.0.1" autocomplete="off"></label>
+        <label class="fld">Port<input id="bcfg-port" type="number" min="1" max="65535" value="8080"></label>
+        <label class="fld">API key (optional)<input id="bcfg-api-key" type="password" autocomplete="off" placeholder="passed on the command line"></label>
+      </div>
+      <p class="estnote">From Basalt's configuration reference: <code>vram-reserve-mib</code> at least 256 on Windows, <code>ple-inflight</code> at least 1, and <code>kv</code> int8/q4_0/fp16 for Flash-Next. The API key is never written to basalt_config.json (Basalt refuses it there); the helper passes <code>--api-key</code> at start. Blackwell-only: RTX 50 series and a .basalt pack are required.</p>
+      <div class="actions">
+        <button class="btn primary" id="bcfg-save" type="button">Save engine settings</button>
+        <span class="status" id="bcfg-status"></span>
       </div>
     </div>
 
@@ -1840,6 +2905,15 @@ PANEL = r"""<!doctype html>
       <div class="est" id="cat-chips"></div>
       <p class="estnote">Downloads land in G:\qwen\strata. Every install runs with --no-start: it never starts a model.</p>
     </div>
+    <div class="card" style="margin-bottom:16px">
+      <div class="cardhead"><span>Basalt packs</span><span class="badge" id="basalt-offers-badge" data-s="idle">note</span></div>
+      <div class="tablewrap"><table class="tbl">
+        <thead><tr><th>Pack</th><th class="n">Size</th><th>Note</th></tr></thead>
+        <tbody id="basalt-offers"><tr><td colspan="3" class="muted">Loading&hellip;</td></tr></tbody>
+      </table></div>
+      <p class="estnote">No install automation here: download a pack into <code>G:\qwen\basalt\models</code>, then pick it on Models.
+      Blackwell-only. <a id="basalt-hf" href="https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt" target="_blank" rel="noopener">Hugging Face: Qwen3.8-Flash-Next-Basalt</a></p>
+    </div>
     <div class="grid">
       <div class="models" id="cat-models"></div>
       <div>
@@ -1914,11 +2988,13 @@ PANEL = r"""<!doctype html>
             <button class="btn" id="ag-master" type="button" aria-pressed="false">Enabled</button>
           </div>
           <div class="kv" id="ag-bridge-kv" style="margin-top:10px"></div>
-          <p class="estnote" id="ag-how">Claude / Codex / Antigravity &#8594; MCP &#8594; daemon &#8594; persistent OpenCode server &#8594; local Strata.</p>
+          <p class="estnote" id="ag-how">Claude / Codex / Antigravity &#8594; MCP &#8594; daemon &#8594; persistent OpenCode server &#8594; local Basalt (or Strata).</p>
           <div class="actions">
             <button class="btn primary" id="ag-start" type="button">Start</button>
             <button class="btn warn" id="ag-stop" type="button">Stop</button>
             <button class="btn" id="ag-refresh" type="button">Refresh</button>
+            <button class="btn" id="ag-basalt-model" type="button" title="POST the served model id to the daemon /config">Use Basalt model</button>
+            <button class="btn" id="ag-oc-sync" type="button" title="Write the basalt provider in opencode.json">OpenCode sync</button>
             <span class="status" id="ag-bridge-status"></span>
           </div>
         </div>
@@ -1994,6 +3070,13 @@ PANEL = r"""<!doctype html>
           <p class="estnote">The enforceEdits toggle only affects the edit-guard hook; these files are not edited from here.</p>
         </div>
 
+        <div class="card" style="margin-bottom:16px">
+          <div class="cardhead"><span>Basalt / OpenCode</span><span class="badge" id="ag-basalt-badge" data-s="idle">checking</span></div>
+          <div class="kv" id="ag-basalt-kv"></div>
+          <p class="estnote" id="ag-basalt-msg">Provider <code>basalt</code>: baseURL <code>http://127.0.0.1:8080/v1</code> with the Basalt model id. Sync keeps every other provider and a .bak-basalt backup.</p>
+          <pre id="ag-basalt-json" hidden></pre>
+        </div>
+
         <div class="card">
           <div class="cardhead"><span>Logs</span><span class="muted" style="text-transform:none;font-weight:400">last 60</span></div>
           <pre id="ag-logs">(no agent logs yet)</pre>
@@ -2004,6 +3087,43 @@ PANEL = r"""<!doctype html>
 
   <section id="view-monitor" hidden>
     <div class="card" id="monplaceholder"><div class="monmsg" id="monmsg">No model is running. Start one on the Models tab.</div></div>
+    <div id="monbasalt" hidden>
+      <div class="grid">
+        <div>
+          <div class="card" style="margin-bottom:16px">
+            <div class="cardhead"><span>Model state</span><span class="badge" id="mb-state" data-s="idle">idle</span></div>
+            <div class="monstate"><b id="mb-label">Waiting</b><span class="muted" id="mb-detail"></span></div>
+            <div class="bar"><div id="mb-bar"></div></div>
+          </div>
+          <div class="card" style="margin-bottom:16px">
+            <div class="cardhead"><span>Speed</span><span id="mb-speed-label" class="muted"></span></div>
+            <div class="big"><b id="mb-speed">--</b><span>tok/s</span></div>
+            <div class="kv"><span>Prefill</span><b id="mb-prefill">--</b><span>Slots / queue</span><b id="mb-slots">--</b></div>
+            <svg class="spark" viewBox="0 0 260 46" preserveAspectRatio="none" aria-hidden="true"><polyline id="mb-spark" points=""/></svg>
+          </div>
+          <div class="card">
+            <div class="cardhead"><span>Recent requests</span><span id="mb-count"></span></div>
+            <div class="tablewrap"><table class="tbl">
+              <thead><tr><th>Time</th><th>Status</th><th class="n">Prompt</th><th class="n">Out</th><th class="n">Prefill</th><th class="n">Decode</th><th class="n">Dur</th></tr></thead>
+              <tbody id="mb-rows"><tr><td colspan="7" class="muted">No requests yet</td></tr></tbody>
+            </table></div>
+          </div>
+        </div>
+        <div>
+          <div class="card" style="margin-bottom:16px"><div class="cardhead"><span>Model</span></div><div class="kv" id="mb-model"></div></div>
+          <div class="card" style="margin-bottom:16px"><div class="cardhead"><span>Tokens / experts</span></div><div class="kv" id="mb-experts"></div></div>
+          <div class="card" style="margin-bottom:16px"><div class="cardhead"><span>GPU / RAM</span><span id="mb-gpuutil"></span></div><div class="bar"><div id="mb-vram"></div></div><div class="kv" id="mb-hw"></div></div>
+          <div class="card">
+            <div class="cardhead"><span>Memory</span></div>
+            <div class="actions" style="margin-top:0">
+              <button class="btn" id="mb-stop" type="button">Stop Basalt</button>
+              <button class="btn" id="mb-refresh" type="button">Refresh</button>
+            </div>
+            <p class="monmsg" style="margin:10px 0 0"><a id="mb-open" href="http://127.0.0.1:8080/" target="_blank" rel="noopener">Open Basalt's own page (new tab)</a></p>
+          </div>
+        </div>
+      </div>
+    </div>
     <div id="monlive" hidden>
       <div class="grid">
         <div>
@@ -2066,6 +3186,7 @@ PANEL = r"""<!doctype html>
         <div class="card" style="margin-bottom:16px">
           <div class="cardhead"><span>Launch defaults</span><span class="badge" id="set-saved" data-s="idle">loaded</span></div>
           <div class="advgrid" style="margin-top:0">
+            <label class="fld">Backend<select id="set-backend"><option value="basalt">Basalt</option><option value="strata">Strata</option></select></label>
             <label class="fld">Model<select id="set-model"></select></label>
             <label class="fld">Context<select id="set-context"></select></label>
             <label class="fld">KV<select id="set-kv"><option value="int8">int8</option><option value="q4_0">q4_0</option></select></label>
@@ -2099,6 +3220,14 @@ PANEL = r"""<!doctype html>
           <div class="trow">
             <span class="tname"><b>Logs</b><br><span class="muted" style="font-size:11.5px">G:\qwen\logs</span></span>
             <button class="btn" type="button" data-folder="logs">Open</button>
+          </div>
+          <div class="trow">
+            <span class="tname"><b>Basalt app</b><br><span class="muted" style="font-size:11.5px">G:\qwen\basalt\app\basalt-v0.7.1-windows-x64</span></span>
+            <button class="btn" type="button" data-folder="basalt_app">Open</button>
+          </div>
+          <div class="trow">
+            <span class="tname"><b>Basalt packs</b><br><span class="muted" style="font-size:11.5px">G:\qwen\basalt\models</span></span>
+            <button class="btn" type="button" data-folder="basalt_models">Open</button>
           </div>
           <p class="estnote" id="set-folder-status" style="margin:8px 0 0"></p>
         </div>
@@ -2138,6 +3267,8 @@ PANEL = r"""<!doctype html>
 (() => {
   const $ = (id) => document.getElementById(id);
   let models = [], sel = null, ctxSel = 262144, currentTab = "models", sparkData = [], colabTimer = null;
+  let backend = "basalt", basaltPacks = [], bpackSel = null, bctx = 131072, bStatus = null,
+      bLoaded = false, bBackendTimer = null, monBBusy = false, sparkB = [];
   let agentsTimer = null, agentsLogTimer = null, agOn = true, agHealth = null,
       agErr = "", agJobs = [], agSel = null, agPeek = null, agCfg = null,
       agClientsData = null, agBusy = false, agDeepLoaded = false, agRefreshing = false,
@@ -2225,6 +3356,255 @@ PANEL = r"""<!doctype html>
     }
   }
 
+  // --- Basalt backend -----------------------------------------------------
+  function basaltSelected() { return basaltPacks.find((p) => p.path === bpackSel) || null; }
+
+  function applyBasaltSettings(s) {
+    if (!s) return;
+    bctx = Number(s.basalt_ctx) || 131072;
+    const set = (id, v) => { const el = $(id); if (el && v != null) el.value = String(v); };
+    set("bcfg-gpu", s.basalt_gpu || "0");
+    set("bcfg-ctx", s.basalt_ctx || 131072);
+    set("bcfg-kv", s.basalt_kv || "int8");
+    set("bcfg-vision", s.basalt_vision || "off");
+    set("bcfg-relaxed", Number(s.basalt_relaxed || 0));
+    set("bcfg-resident", s.basalt_resident === false ? "false" : "true");
+    set("bcfg-vram", s.basalt_vram_reserve || 700);
+    set("bcfg-ple-io", s.basalt_ple_io || "direct");
+    set("bcfg-ple-inflight", s.basalt_ple_inflight || 256);
+    set("bcfg-cache-disk", s.basalt_cache_disk || 0);
+    set("bcfg-idle-sleep", s.basalt_idle_sleep || 0);
+    set("bcfg-host", s.basalt_host || "127.0.0.1");
+    set("bcfg-port", s.basalt_port || 8080);
+    set("bcfg-api-key", s.basalt_api_key || "");
+    drawBasaltCtx(bctx);
+  }
+
+  function drawBasaltCtx(want) {
+    const list = [65536, 131072, 262144];
+    if (!list.includes(want)) want = 131072;
+    bctx = want;
+    const box = $("bctx"); if (!box) return;
+    box.innerHTML = "";
+    for (const v of list) {
+      const b = document.createElement("button");
+      b.type = "button"; b.textContent = kb(v); b.dataset.v = v;
+      b.title = v === 262144 ? "Flash-Next maximum" : "";
+      b.setAttribute("aria-pressed", String(v === bctx));
+      b.onclick = () => { bctx = v; drawBasaltCtx(v); const c = $("bcfg-ctx"); if (c) c.value = String(v); computeBasaltEst(); };
+      box.appendChild(b);
+    }
+    $("bctxmax").textContent = "max " + kb(262144);
+    const c = $("bcfg-ctx"); if (c) c.value = String(bctx);
+    computeBasaltEst();
+  }
+
+  function drawBasaltPacks() {
+    const box = $("bpacks"); if (!box) return;
+    box.innerHTML = "";
+    $("bpackcount").textContent = basaltPacks.length ? basaltPacks.length + " available" : "";
+    if (!basaltPacks.length) {
+      const p = document.createElement("p"); p.className = "muted";
+      p.textContent = "No .basalt packs found. Download one into G:\\qwen\\basalt\\models.";
+      box.appendChild(p); return;
+    }
+    for (const pack of basaltPacks) {
+      const b = document.createElement("button");
+      b.type = "button"; b.className = "mcard" + (pack.path === bpackSel ? " sel" : "");
+      b.dataset.path = pack.path; b.dataset.key = pack.name;
+      b.innerHTML = '<span class="radio"></span><span class="mbody"><span class="mname"></span><span class="mmeta"></span></span>';
+      b.querySelector(".mname").textContent = pack.name;
+      const bits = [fmtN(pack.size_gb, 1) + " GiB"];
+      if (!pack.complete && pack.expected_gb) bits.push("downloading - " + fmtN(pack.expected_gb, 1) + " GiB expected");
+      else if (!pack.complete) bits.push("empty / downloading");
+      else bits.push("ready");
+      if (pack.configured) bits.push("in config");
+      b.querySelector(".mmeta").textContent = bits.join(" - ");
+      b.onclick = () => { bpackSel = pack.path; drawBasaltPacks(); computeBasaltEst(); };
+      if (pack.configured && bStatus && bStatus.up) {
+        const t = document.createElement("span"); t.className = "mtag"; t.textContent = "running"; b.appendChild(t);
+      }
+      box.appendChild(b);
+    }
+  }
+
+  function computeBasaltEst() {
+    const p = basaltSelected();
+    const size = $("b-est-size"), status = $("b-est-status"), ctx = $("b-est-ctx"), fit = $("b-est-fit");
+    if (!size) return;
+    if (!p) {
+      size.textContent = "--"; status.textContent = "no pack"; ctx.textContent = kb(bctx);
+      fit.textContent = "no pack"; fit.dataset.s = "over"; return;
+    }
+    size.textContent = fmtN(p.size_gb, 1) + " GiB";
+    if (!p.complete && p.expected_gb) status.textContent = fmtN(100 * p.size_gb / p.expected_gb, 0) + "% of " + fmtN(p.expected_gb, 1) + " GiB";
+    else status.textContent = p.complete ? "ready" : "empty";
+    ctx.textContent = kb(bctx);
+    fit.textContent = p.complete ? "ready" : "incomplete";
+    fit.dataset.s = p.complete ? "ok" : "tight";
+  }
+
+  async function loadPacks() {
+    try {
+      const d = await api("/api/backend/packs");
+      basaltPacks = d.packs || [];
+      if (!bpackSel || !basaltPacks.some((p) => p.path === bpackSel)) {
+        const c = basaltPacks.find((p) => p.configured) || basaltPacks.find((p) => p.complete) || basaltPacks[0];
+        bpackSel = c ? c.path : null;
+      }
+      drawBasaltPacks(); computeBasaltEst();
+    } catch (e) {
+      $("bpackcount").textContent = "unavailable";
+    }
+  }
+
+  async function loadBackendStatus() {
+    try {
+      const d = await api("/api/backend/status");
+      bStatus = d;
+      const badge = $("backend-badge");
+      if (badge) { badge.textContent = d.backend; badge.dataset.s = d.backend === "basalt" ? "ok" : "idle"; }
+      const cfgPath = $("b-config-path"); if (cfgPath && d.dirs) cfgPath.textContent = d.dirs.config || "";
+      const url = d.url || "http://127.0.0.1:8080";
+      const p = d.pack ? d.pack.name + " (" + fmtN(d.pack.size_gb, 1) + " GiB" + (d.pack.complete ? "" : ", downloading") + ")" : "none";
+      $("backend-note").textContent = "Basalt " + url + " is " + (d.up ? "UP" : "down") + " - pack: " + p +
+        " - log: " + (d.log || "");
+      if ($("mb-open")) $("mb-open").href = url + "/";
+      $("bstart").disabled = !!d.up || !basaltPacks.length;
+      $("bstop").disabled = !d.up;
+      drawBasaltPacks();
+      return d;
+    } catch (e) {
+      $("backend-note").textContent = "Backend status failed: " + e.message;
+      return null;
+    }
+  }
+
+  async function loadBackendLogs() {
+    try {
+      const d = await api("/api/backend/logs?tail=200");
+      $("blogwrap").hidden = false;
+      $("blog").textContent = d.log || "(no Basalt log yet)";
+    } catch (e) { $("blogwrap").hidden = false; $("blog").textContent = "Log unavailable: " + e.message; }
+  }
+
+  async function loadBasaltPage() {
+    bLoaded = true;
+    try { applyBasaltSettings(await api("/api/settings")); } catch (e) {}
+    await loadPacks();
+    await loadBackendStatus();
+  }
+
+  function basaltCfgPayload() {
+    return {
+      basalt_gpu: $("bcfg-gpu").value.trim(), basalt_ctx: Number($("bcfg-ctx").value),
+      basalt_kv: $("bcfg-kv").value, basalt_vision: $("bcfg-vision").value,
+      basalt_relaxed: Number($("bcfg-relaxed").value),
+      basalt_resident: $("bcfg-resident").value === "true",
+      basalt_vram_reserve: Number($("bcfg-vram").value),
+      basalt_ple_io: $("bcfg-ple-io").value,
+      basalt_ple_inflight: Number($("bcfg-ple-inflight").value),
+      basalt_cache_disk: Number($("bcfg-cache-disk").value),
+      basalt_idle_sleep: Number($("bcfg-idle-sleep").value),
+      basalt_host: $("bcfg-host").value.trim(), basalt_port: Number($("bcfg-port").value),
+      basalt_api_key: $("bcfg-api-key").value
+    };
+  }
+
+  async function saveBasaltCfg(withPack) {
+    const payload = basaltCfgPayload();
+    if (withPack && bpackSel) payload.pack = bpackSel;
+    const r = await api(withPack ? "/api/backend/select" : "/api/backend/config",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    if (r.settings) applyBasaltSettings(r.settings);
+    drawBasaltCtx(Number($("bcfg-ctx").value));
+    await loadBackendStatus();
+    return r;
+  }
+
+  function markBasaltRunning() {
+    const configured = bStatus && bStatus.pack ? bStatus.pack.path : null;
+    document.querySelectorAll("#bpacks .mcard").forEach((b) => {
+      const on = !!configured && b.dataset.path === configured && bStatus && bStatus.up;
+      b.classList.toggle("sel", on || b.dataset.path === bpackSel);
+      const tag = b.querySelector(".mtag");
+      if (on && !tag) { const t = document.createElement("span"); t.className = "mtag"; t.textContent = "running"; b.appendChild(t); }
+      else if (!on && tag) tag.remove();
+    });
+  }
+
+  function applyBackend(forceLoad) {
+    const isB = backend === "basalt";
+    $("strata-card").hidden = isB;
+    $("basalt-card").hidden = !isB;
+    $("basalt-engine-card").hidden = !isB;
+    document.querySelectorAll("#backend-seg button").forEach((b) =>
+      b.setAttribute("aria-pressed", String(b.dataset.backend === backend)));
+    $("backend-badge").textContent = isB ? "basalt" : "strata";
+    $("backend-badge").dataset.s = isB ? "ok" : "idle";
+    if ($("m-unload")) $("m-unload").textContent = isB ? "Stop model" : "Unload (free RAM)";
+    if ($("m-load")) $("m-load").textContent = isB ? "Start model" : "Load";
+    $("side-hint").innerHTML = isB
+      ? '<p><b>Basalt is the default backend.</b> Stop frees the server and its engine. The API stays at <code>127.0.0.1:8080/v1</code>; OpenCode uses the same URL.</p><p>Helper: <code>127.0.0.1:8099</code></p>'
+      : '<p><b>Strata fallback.</b> Stop unloads the model and frees the RAM. The model API stays at <code>127.0.0.1:8080/v1</code>.</p><p>Helper: <code>127.0.0.1:8099</code></p>';
+    if (isB) { if (forceLoad || !bLoaded) loadBasaltPage(); }
+    else bLoaded = false;
+  }
+
+  async function setBackend(name) {
+    if (name !== "basalt" && name !== "strata") return;
+    if (name === backend) return;
+    try {
+      const s = await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ backend: name }) });
+      backend = s.backend;
+      applyBackend(true);
+      await refresh();
+    } catch (e) {
+      $("backend-note").textContent = "Backend switch failed: " + e.message;
+    }
+  }
+
+  function refreshBasaltState(st) {
+    const dot = $("dot");
+    if (st.serving) {
+      dot.className = "dot on"; $("pilltext").textContent = "online";
+      if (st.served && st.served !== "basalt") {
+        $("bstatus").textContent = "Another engine (" + st.served + ") answers on " + ((bStatus && bStatus.url) || "8080") +
+          ". Stop it before starting Basalt.";
+      } else {
+        $("bstatus").textContent = "Serving " + (st.model_id || "Basalt") + " - " + (st.context || 0).toLocaleString() + " tokens";
+      }
+      $("bstart").textContent = "Start model";
+      $("bstart").disabled = true;
+      $("bstop").disabled = false;
+      $("brestart").disabled = false;
+      markBasaltRunning();
+    } else {
+      dot.className = "dot"; $("pilltext").textContent = "idle";
+      $("bstatus").textContent = "No Basalt server on " + ((bStatus && bStatus.url) || "127.0.0.1:8080") +
+        ". Pick a pack and press Start.";
+      $("bstart").textContent = "Start model";
+      $("bstart").disabled = !basaltPacks.length;
+      $("bstop").disabled = true;
+      $("brestart").disabled = true;
+    }
+    if (st.crashed && st.last) {
+      $("crashbanner").hidden = false;
+      $("crashinfo").textContent = "Was serving " + (st.last.api || st.last.model_key || "Basalt") +
+        " at " + kb(st.last.context || 0) + ". The server is unreachable - nothing is starting.";
+      $("crash-restart").textContent = "Restart Basalt";
+      lastCrash = st.last;
+    } else {
+      $("crashbanner").hidden = true; lastCrash = null;
+    }
+    const now = Date.now();
+    if (now - (refreshBasaltState.at || 0) > 8000) {
+      refreshBasaltState.at = now;
+      loadBackendStatus();
+    }
+  }
+
   let sysTotals = { ram: 93.4, vram: 15.9 };
   function computeEst() {
     const m = selected(); if (!m) return;
@@ -2265,10 +3645,12 @@ PANEL = r"""<!doctype html>
   function showMonOff(msg) {
     $("monplaceholder").hidden = false;
     $("monlive").hidden = true;
+    $("monbasalt").hidden = true;
     $("monmsg").textContent = msg || "No model is running. Start one on the Models tab.";
   }
   async function pollMonitor() {
     if (currentTab !== "monitor") return;
+    if (backend === "basalt") return pollBasaltMonitor();
     let m;
     try { m = await api("/api/engine/metrics"); }
     catch (e) {
@@ -2280,7 +3662,148 @@ PANEL = r"""<!doctype html>
     }
     $("monplaceholder").hidden = true;
     $("monlive").hidden = false;
+    $("monbasalt").hidden = true;
     renderMetrics(m);
+  }
+
+  async function pollBasaltMonitor() {
+    if (monBBusy) return;
+    monBBusy = true;
+    const res = await Promise.allSettled([
+      api("/api/basalt/health"), api("/api/basalt/metrics"), api("/api/sys")]);
+    monBBusy = false;
+    const h = res[0].status === "fulfilled" ? res[0].value : null;
+    const m = res[1].status === "fulfilled" ? res[1].value : null;
+    const sys = res[2].status === "fulfilled" ? res[2].value : null;
+    if (!h && !m) {
+      showMonOff("Basalt is not answering on " + ((bStatus && bStatus.url) || "127.0.0.1:8080") +
+        ". Start it on the Models tab.");
+      return;
+    }
+    $("monplaceholder").hidden = true;
+    $("monlive").hidden = true;
+    $("monbasalt").hidden = false;
+    renderBasaltMonitor(h, m, sys);
+    if (sys) applySys(sys);
+  }
+
+  function renderBasaltMonitor(h, m, sys) {
+    h = h || {}; m = m || {};
+    const live = m.live || {}, eng = m.engine || {}, totals = m.totals || {},
+          reqs = m.requests || [], best = m.best || {};
+    const load = (live.load && typeof live.load === "object") ? live.load : (h.load || {});
+    const loading = !!h.loading || live.state === "loading";
+    let state = live.state || (h.loaded ? "idle" : "unloaded");
+    if (loading) state = "loading";
+    const pct = h.percent != null ? Number(h.percent) : (load.percent != null ? Number(load.percent) : null);
+    const gib = h.gib != null ? Number(h.gib) : (load.gib != null ? Number(load.gib) : null);
+    const badge = $("mb-state"); badge.textContent = state; badge.dataset.s = state;
+    let label = "Waiting for a request", detail = "", bar = 0;
+    if (state === "loading") {
+      label = "Loading weights";
+      bar = pct != null && isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0;
+      detail = (gib != null ? fmtN(gib, 1) + " GiB placed" : "loading") +
+        (live.queued ? " - " + fmtN(live.queued) + " queued" : "");
+    } else if (state === "generating") {
+      label = "Generating";
+      detail = fmtN(live.generated) + " tokens at " + fmtN(live.tok_s, 1) + " tok/s";
+    } else if (state === "reading") {
+      label = "Reading prompt";
+      detail = live.prompt_tokens != null ? fmtN(live.prompt_tokens) + " prompt tokens" : "reading";
+    } else if (state === "asleep") {
+      label = "Asleep"; detail = "The next request wakes it.";
+    } else if (state === "unloaded") {
+      label = "Model unloaded"; detail = "Start it on the Models tab.";
+    } else {
+      const last = reqs[0];
+      if (last) detail = "Last: " + fmtN(last.output_tokens) + " tokens" +
+        (last.decode_tok_s ? " at " + fmtN(last.decode_tok_s, 1) + " tok/s" : "");
+    }
+    $("mb-label").textContent = label;
+    $("mb-detail").textContent = detail;
+    $("mb-bar").style.width = bar + "%";
+
+    let speed = live.tok_s;
+    if (speed == null && best.decode) speed = best.decode.tok_s;
+    if (speed == null && reqs[0]) speed = reqs[0].decode_tok_s;
+    $("mb-speed").textContent = speed == null ? "--" : fmtN(speed, 1);
+    $("mb-speed-label").textContent = state === "generating" ? "decode now" : "best / last";
+    const slots = live.slots || {};
+    $("mb-slots").textContent = (slots.active != null ? slots.active : 0) + " / " +
+      (slots.total != null ? slots.total : "--") + " active - queue " +
+      (live.queued != null ? live.queued : (slots.queue_depth != null ? slots.queue_depth : 0));
+    const bestPre = best.prefill && best.prefill.tok_s;
+    const pre = live.prefill_tok_s_mean != null ? live.prefill_tok_s_mean : bestPre;
+    $("mb-prefill").textContent = pre == null ? "--" : fmtN(pre, 0) + " t/s";
+    if (speed != null && state === "generating") { sparkB.push(speed); if (sparkB.length > 60) sparkB.shift(); }
+    const mx = Math.max.apply(null, sparkB.concat([1]));
+    $("mb-spark").setAttribute("points", sparkB.map((v, i) =>
+      ((sparkB.length < 2 ? 0 : i / (sparkB.length - 1) * 260) + "," + (46 - (v / mx) * 40))).join(" "));
+
+    let outSum = 0;
+    for (const r of reqs) outSum += Number(r.output_tokens) || 0;
+    kvRows($("mb-model"), [
+      ["Model", h.model || eng.model || "--"],
+      ["Loaded", h.loaded ? "yes" : (loading ? "loading" : "no")],
+      ["Max context", (h.max_context || eng.max_context) ? fmtN(h.max_context || eng.max_context) : "--"],
+      ["Slots", (slots.total != null ? slots.total : "--")],
+      ["Server", (bStatus && bStatus.url) || "127.0.0.1:8080"]
+    ]);
+    kvRows($("mb-experts"), [
+      ["Requests", fmtN(totals.requests)],
+      ["Prompt tokens", fmtN(totals.prompt != null ? totals.prompt : totals.prompt_tokens)],
+      ["Reused tokens", fmtN(totals.reused)],
+      ["Out (recent)", fmtN(outSum)],
+      ["Decode time", totals.decode_ms != null ? fmtN(Number(totals.decode_ms) / 1000, 1) + " s" : "--"],
+      ["Expert slots", eng.expert_slots != null ? fmtN(eng.expert_slots) : "--"]
+    ]);
+    const em = m.experts_map;
+    const tiers = [0, 0, 0, 0];
+    let tierTotal = null;
+    if (em && Array.isArray(em.tier)) {
+      tierTotal = em.total || em.tier.length;
+      for (const t of em.tier) if (t >= 0 && t < 4) tiers[t]++;
+    }
+    const spill = eng.spill || {};
+    const rows = document.createElement("div");
+    kvRows(rows, [
+      ["Tier: VRAM", tierTotal == null ? "--" : fmtN(tiers[0])],
+      ["Tier: peer", tierTotal == null ? "--" : fmtN(tiers[1])],
+      ["Tier: RAM", tierTotal == null ? "--" : fmtN(tiers[2])],
+      ["Tier: SSD", tierTotal == null ? "--" : fmtN(tiers[3])],
+      ["SSD experts", spill.experts != null ? fmtN(spill.experts) + (spill.total ? " / " + fmtN(spill.total) : "") : "--"]
+    ]);
+    const expertBox = $("mb-experts");
+    expertBox.innerHTML += rows.innerHTML;
+
+    if (sys && sys.vram_total_mb) {
+      const used = Number(sys.vram_used_mb) || 0, total = Number(sys.vram_total_mb) || 0;
+      $("mb-gpuutil").textContent = (sys.gpu_util != null ? sys.gpu_util + "% util" : "");
+      $("mb-vram").style.width = total ? Math.round(100 * used / total) + "%" : "0%";
+      kvRows($("mb-hw"), [
+        ["GPU", sys.gpu_name || "GPU"],
+        ["VRAM", fmtN(used / 1024, 1) + " / " + fmtN(total / 1024, 1) + " GB"],
+        ["RAM", sys.ram_free_gb != null ? sys.ram_free_gb + " / " + sys.ram_total_gb + " GB free" : "--"],
+        ["G: free", sys.free_gb != null ? sys.free_gb + " GB" : "--"]
+      ]);
+    } else {
+      kvRows($("mb-hw"), [["GPU", "--"], ["VRAM", "--"], ["RAM", "--"], ["G: free", "--"]]);
+    }
+
+    $("mb-count").textContent = totals.requests ? fmtN(totals.requests) + " total" : "";
+    if (!reqs.length) {
+      $("mb-rows").innerHTML = '<tr><td colspan="7" class="muted">No requests yet</td></tr>';
+    } else {
+      $("mb-rows").innerHTML = reqs.slice(0, 8).map((r) => {
+        const t = new Date((r.time || 0) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
+        const pr = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
+        return "<tr><td>" + escH(t) + "</td><td>" + escH(r.finish || "") + "</td><td class=\"n\">" +
+          fmtN(r.prompt_tokens) + "</td><td class=\"n\">" + fmtN(r.output_tokens) + "</td><td class=\"n\">" +
+          fmtN(pr) + "</td><td class=\"n\">" + fmtN(r.decode_tok_s, 1) + "</td><td class=\"n\">" +
+          fmtN(r.duration_s, 1) + "s</td></tr>";
+      }).join("");
+    }
   }
   function kvRows(el, rows) {
     el.innerHTML = rows.map(([k, v]) => "<span>" + escH(k) + "</span><b>" + escH(v) + "</b>").join("");
@@ -2379,8 +3902,12 @@ PANEL = r"""<!doctype html>
     const el = $("chat-model"); if (!el) return;
     if (chatTarget() === "cloud") return;
     if (st && st.serving) {
+      const served = st.served || st.backend;
       const m = models.find((x) => x.api === st.model_id);
-      el.textContent = m ? m.name : (st.model_id || "model");
+      el.textContent = served === "basalt"
+        ? ("Basalt - " + (st.model_id || "model"))
+        : (m ? m.name : (st.model_id || "model"));
+      return;
     } else {
       el.textContent = "No model running - start one on the Models tab";
     }
@@ -2668,14 +4195,24 @@ PANEL = r"""<!doctype html>
     const badge = $("oc-status");
     try {
       const d = await api("/api/opencode");
-      const good = d.ok && d.provider_found && (!d.missing || !d.missing.length);
+      const good = backend === "basalt" && d.basalt_provider
+        ? true : (d.ok && d.provider_found && (!d.missing || !d.missing.length));
       badge.dataset.s = good ? "ok" : (d.ok ? "warn" : "bad");
       badge.textContent = good ? "configured" : (d.ok ? "needs setup" : "unreadable");
-      kvRows($("oc-kv"), [["Config", d.ok ? "read" : "missing"], ["Provider", d.provider_found ? "strata" : "absent"],
-                          ["Models", (d.models || []).length + " listed"]]);
+      kvRows($("oc-kv"), [["Config", d.ok ? "read" : "missing"],
+                          ["Strata provider", d.provider_found ? "present" : "absent"],
+                          ["Basalt provider", d.basalt_provider ? "present" : "absent"],
+                          ["Default model", d.default_model || "--"]]);
       const miss = d.missing || [];
-      $("oc-missing").textContent = miss.length ? ("Missing: " + miss.join(", ")) : "All expected models present.";
-      $("oc-missing").style.color = miss.length ? "var(--warn)" : "var(--muted)";
+      if (backend === "basalt") {
+        $("oc-missing").textContent = d.basalt_provider
+          ? "Basalt provider is set (" + ((d.basalt_models || [])[0] || "model") + "). Sync again from Agents after a model change."
+          : "No basalt provider yet - press OpenCode sync on Agents while Basalt is up.";
+        $("oc-missing").style.color = d.basalt_provider ? "var(--muted)" : "var(--warn)";
+      } else {
+        $("oc-missing").textContent = miss.length ? ("Missing: " + miss.join(", ")) : "All expected models present.";
+        $("oc-missing").style.color = miss.length ? "var(--warn)" : "var(--muted)";
+      }
     } catch (e) {
       badge.dataset.s = "bad"; badge.textContent = "helper error";
       $("oc-missing").textContent = "Could not read /api/opencode: " + e.message;
@@ -2683,15 +4220,48 @@ PANEL = r"""<!doctype html>
     }
   }
 
+  function applySys(sys) {
+    if (sys.ram_total_gb) {
+      sysTotals.ram = sys.ram_total_gb;
+      if (sys.vram_total_mb) sysTotals.vram = sys.vram_total_mb / 1024;
+      $("rampct").textContent = sys.ram_pct + "% used";
+      $("rambar").style.width = sys.ram_pct + "%";
+      $("ramkv").innerHTML = "<span>Free</span><b>" + sys.ram_free_gb + " GB</b><span>Total</span><b>" + sys.ram_total_gb + " GB</b>";
+    }
+    if (sys.vram_total_mb) {
+      const pct = Math.round(100 * sys.vram_used_mb / sys.vram_total_mb);
+      $("gpuutil").textContent = sys.gpu_util + "% util";
+      $("vrambar").style.width = pct + "%";
+      $("gpukv").innerHTML = "<span>VRAM used</span><b>" + sys.vram_used_mb + " / " + sys.vram_total_mb + " MB</b><span>GPU load</span><b>" + sys.gpu_util + "%</b>";
+    }
+    if (sys.free_gb != null) {
+      $("disk-label").textContent = sys.free_gb + " GB free";
+      $("diskbar").style.width = (sys.pct || 0) + "%";
+      $("diskkv").innerHTML = "<span>Free</span><b>" + sys.free_gb + " GB</b><span>Used</span><b>" +
+        (sys.used_gb || 0) + " GB</b><span>Total</span><b>" + (sys.total_gb || 0) + " GB</b>";
+    }
+    renderTrunks(sys.trunks);
+  }
+
   async function refresh() {
+    let st;
     try {
-      const st = await api("/api/state");
-      setChatModel(st);
-      if (!st.serving && !st.starting) {
-        if (currentTab === "monitor") showMonOff();
-      } else if (st.serving && currentTab === "monitor") {
-        pollMonitor();
-      }
+      st = await api("/api/state");
+    } catch (e) {
+      $("dot").className = "dot"; $("pilltext").textContent = "helper down";
+      $("status").textContent = "Helper is not running - start it with start-panel.bat";
+      return;
+    }
+    backend = st.backend === "strata" ? "strata" : "basalt";
+    applyBackend();
+    setChatModel(st);
+    if (currentTab === "monitor") {
+      if (!st.serving && !st.starting) showMonOff();
+      else pollMonitor();
+    }
+    if (backend === "basalt") {
+      refreshBasaltState(st);
+    } else {
       const dot = $("dot");
       if (st.serving) {
         dot.className = "dot on"; $("pilltext").textContent = "online";
@@ -2727,33 +4297,9 @@ PANEL = r"""<!doctype html>
       } else {
         $("crashbanner").hidden = true; lastCrash = null;
       }
-
-      const sys = await api("/api/sys");
-      if (sys.ram_total_gb) {
-        sysTotals.ram = sys.ram_total_gb;
-        if (sys.vram_total_mb) sysTotals.vram = sys.vram_total_mb / 1024;
-        $("rampct").textContent = sys.ram_pct + "% used";
-        $("rambar").style.width = sys.ram_pct + "%";
-        $("ramkv").innerHTML = "<span>Free</span><b>" + sys.ram_free_gb + " GB</b><span>Total</span><b>" + sys.ram_total_gb + " GB</b>";
-      }
-      if (sys.vram_total_mb) {
-        const pct = Math.round(100 * sys.vram_used_mb / sys.vram_total_mb);
-        $("gpuutil").textContent = sys.gpu_util + "% util";
-        $("vrambar").style.width = pct + "%";
-        $("gpukv").innerHTML = "<span>VRAM used</span><b>" + sys.vram_used_mb + " / " + sys.vram_total_mb + " MB</b><span>GPU load</span><b>" + sys.gpu_util + "%</b>";
-      }
-      if (sys.free_gb != null) {
-        $("disk-label").textContent = sys.free_gb + " GB free";
-        $("diskbar").style.width = (sys.pct || 0) + "%";
-        $("diskkv").innerHTML = "<span>Free</span><b>" + sys.free_gb + " GB</b><span>Used</span><b>" +
-          (sys.used_gb || 0) + " GB</b><span>Total</span><b>" + (sys.total_gb || 0) + " GB</b>";
-      }
-      renderTrunks(sys.trunks);
-      computeEst();
-    } catch (e) {
-      $("dot").className = "dot"; $("pilltext").textContent = "helper down";
-      $("status").textContent = "Helper is not running - start it with start-panel.bat";
     }
+    try { applySys(await api("/api/sys")); } catch (e) {}
+    if (backend === "strata") computeEst();
   }
 
   $("start").onclick = async () => {
@@ -2801,21 +4347,115 @@ PANEL = r"""<!doctype html>
 
   $("m-unload").onclick = async () => {
     const b = $("m-unload"); b.disabled = true;
-    try { await api("/api/engine/unload", { method: "POST" }); } catch (e) { showMonOff("Unload failed: " + e.message); }
+    try {
+      if (backend === "basalt") { await api("/api/backend/stop", { method: "POST" }); }
+      else { await api("/api/engine/unload", { method: "POST" }); }
+    } catch (e) { showMonOff("Stop failed: " + e.message); }
     b.disabled = false; setTimeout(pollMonitor, 600);
   };
   $("m-load").onclick = async () => {
     const b = $("m-load"); b.disabled = true;
-    try { await api("/api/engine/load", { method: "POST" }); } catch (e) { showMonOff("Load failed: " + e.message); }
+    try {
+      if (backend === "basalt") {
+        const p = basaltSelected();
+        if (!p) throw new Error("pick a pack first");
+        await api("/api/backend/start", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(Object.assign(basaltCfgPayload(), { pack: p.path, context: bctx })) });
+      } else { await api("/api/engine/load", { method: "POST" }); }
+    } catch (e) { showMonOff("Start failed: " + e.message); }
     b.disabled = false; setTimeout(pollMonitor, 1200);
   };
+  $("mb-refresh").onclick = pollMonitor;
+  $("mb-stop").onclick = async () => {
+    if (!confirm("Stop Basalt and its engine?")) return;
+    const b = $("mb-stop"); b.disabled = true;
+    try { await api("/api/backend/stop", { method: "POST" }); } catch (e) { showMonOff("Stop failed: " + e.message); }
+    b.disabled = false; setTimeout(pollMonitor, 1200); setTimeout(refresh, 1200);
+  };
+
+  function basaltErr(e) {
+    const s = String((e && e.message) || e || "error");
+    if (s.indexOf("pack-incomplete") >= 0) return "The pack is still downloading - wait for it to finish, then Start.";
+    if (s.indexOf("pack-missing") >= 0) return "No .basalt pack found in G:\\qwen\\basalt\\models.";
+    if (s.indexOf("backend-running") >= 0) return "Basalt already answers on 127.0.0.1:8080 - Stop it first.";
+    if (s.indexOf("basalt-missing") >= 0) return "bin\\basalt.exe is missing under the Basalt app folder.";
+    if (s.indexOf("basalt-paths") >= 0) return "A Basalt path is invalid - check Settings and basalt_config.json.";
+    return s;
+  }
+
+  document.querySelectorAll("#backend-seg button").forEach((b) => (b.onclick = () => setBackend(b.dataset.backend)));
+  $("bpack-refresh").onclick = async () => { await loadPacks(); await loadBackendStatus(); };
+  $("bstart").onclick = async () => {
+    const p = basaltSelected();
+    if (!p) { $("bstatus").textContent = "Pick a pack first."; return; }
+    $("bstatus").textContent = "Starting Basalt with " + p.name + " at " + kb(bctx) + "...";
+    try {
+      const r = await api("/api/backend/start", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(Object.assign(basaltCfgPayload(), { pack: p.path, context: bctx })) });
+      $("bstatus").textContent = "Start accepted (pid " + r.pid + ") - loading; watch Monitor.";
+      setTimeout(refresh, 1500); setTimeout(loadBackendStatus, 3000);
+    } catch (e) {
+      $("bstatus").textContent = basaltErr(e);
+      loadBackendLogs();
+    }
+  };
+  $("brestart").onclick = async () => {
+    const p = basaltSelected();
+    if (!p) { $("bstatus").textContent = "Pick a pack first."; return; }
+    if (!confirm("Restart Basalt with " + p.name + " at " + kb(bctx) + "?")) return;
+    $("bstatus").textContent = "Restarting with " + p.name + "...";
+    try {
+      await api("/api/backend/stop", { method: "POST" });
+      const r = await api("/api/backend/start", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(Object.assign(basaltCfgPayload(), { pack: p.path, context: bctx })) });
+      $("bstatus").textContent = "Restart accepted (pid " + r.pid + ") - loading; watch Monitor.";
+    } catch (e) { $("bstatus").textContent = basaltErr(e); }
+    setTimeout(refresh, 1500); setTimeout(loadBackendStatus, 3000);
+  };
+  $("bstop").onclick = async () => {
+    if (!confirm("Stop Basalt and its engine? The 8080 API goes away until the next start.")) return;
+    $("bstatus").textContent = "Stopping Basalt...";
+    try {
+      const r = await api("/api/backend/stop", { method: "POST" });
+      $("bstatus").textContent = "Stopped - python processes killed: " + ((r.python_killed || []).length) + ".";
+    } catch (e) { $("bstatus").textContent = "Stop failed: " + e.message; }
+    setTimeout(refresh, 1000); setTimeout(loadBackendStatus, 1500);
+  };
+  $("bsavecfg").onclick = async () => {
+    $("bcfg-status").textContent = "Writing basalt_config.json...";
+    try {
+      const r = await saveBasaltCfg(true);
+      $("bcfg-status").textContent = "Wrote " + r.pack + " to " + r.config + ".";
+      $("bstatus").textContent = "Config saved - press Start to load it.";
+    } catch (e) { $("bcfg-status").textContent = "Save config failed: " + basaltErr(e); }
+  };
+  $("bcfg-save").onclick = async () => {
+    $("bcfg-status").textContent = "Saving...";
+    try {
+      const r = await saveBasaltCfg(false);
+      $("bcfg-status").textContent = "Saved " + new Date().toLocaleTimeString() + " - config: " + r.config + ".";
+      $("bcfg-badge").dataset.s = "ok"; $("bcfg-badge").textContent = "saved";
+    } catch (e) { $("bcfg-status").textContent = "Save failed: " + basaltErr(e); }
+  };
+  $("blog-btn").onclick = loadBackendLogs;
+  $("bcfg-ctx").onchange = () => { bctx = Number($("bcfg-ctx").value) || 131072; drawBasaltCtx(bctx); };
 
   $("preset-apply").onclick = applyPreset;
   $("preset-save").onclick = savePreset;
   $("preset-del").onclick = deletePreset;
   $("bench-run").onclick = runBench;
   $("crash-restart").onclick = async () => {
-    if (!lastCrash || !lastCrash.model_key) return;
+    if (!lastCrash) return;
+    if (backend === "basalt" || lastCrash.api) {
+      $("crashinfo").textContent = "Restarting Basalt ...";
+      try {
+        await api("/api/backend/start", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ context: lastCrash.context }) });
+      } catch (e) { $("crashinfo").textContent = "Restart failed: " + basaltErr(e); }
+      setTimeout(refresh, 1200);
+      return;
+    }
+    if (!lastCrash.model_key) return;
     $("crashinfo").textContent = "Restarting " + lastCrash.model_key + " ...";
     try {
       await api("/api/start", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -2864,6 +4504,7 @@ PANEL = r"""<!doctype html>
 
   function applySettings(s) {
     $("set-theme").value = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+    $("set-backend").value = s.backend === "strata" ? "strata" : "basalt";
     drawSetModels(s.default_model);
     drawSetContexts($("set-model").value, s.default_context);
     $("set-kv").value = s.kv;
@@ -2904,15 +4545,18 @@ PANEL = r"""<!doctype html>
     badge.dataset.s = "idle"; badge.textContent = "checking";
     try {
       const d = await api("/api/opencode");
-      const good = !!(d.ok && d.provider_found && (!d.missing || !d.missing.length));
+      const good = !!(d.ok && (d.provider_found || d.basalt_provider));
       badge.dataset.s = good ? "ok" : "bad";
       badge.textContent = good ? "configured" : (d.ok ? "needs setup" : "unreadable");
       kvRows($("set-oc-kv"), [["Config", d.ok ? "read" : "missing"],
-                              ["Provider", d.provider_found ? "strata" : "absent"],
-                              ["Models", (d.models || []).length + " listed"]]);
+                              ["Strata provider", d.provider_found ? "present" : "absent"],
+                              ["Basalt provider", d.basalt_provider ? "present" : "absent"],
+                              ["Default model", d.default_model || "--"]]);
       const miss = d.missing || [];
-      $("set-oc-missing").textContent = miss.length ? ("Missing: " + miss.join(", ")) : "All expected models present.";
-      $("set-oc-missing").style.color = miss.length ? "var(--warn)" : "var(--muted)";
+      $("set-oc-missing").textContent = d.basalt_provider
+        ? "Basalt provider present. Run OpenCode sync on Agents after changing packs."
+        : (miss.length ? ("Strata missing: " + miss.join(", ")) : "All expected Strata models present.");
+      $("set-oc-missing").style.color = (!d.basalt_provider && miss.length) ? "var(--warn)" : "var(--muted)";
     } catch (e) {
       badge.dataset.s = "bad"; badge.textContent = "error";
       $("set-oc-missing").textContent = "Could not read /api/opencode: " + e.message;
@@ -2924,7 +4568,8 @@ PANEL = r"""<!doctype html>
     try {
       const v = await api("/api/version");
       $("set-ver").textContent = "v" + v.panel;
-      const rows = [["Panel", "v" + v.panel], ["Strata", String(v.strata || "unknown")],
+      const rows = [["Panel", "v" + v.panel], ["Backend", String(v.backend || "basalt")],
+                    ["Basalt", String(v.basalt || "unknown")], ["Strata", String(v.strata || "unknown")],
                     ["Python", String(v.python || "unknown")],
                     ["Panel port", String(v.port)], ["Engine port", String(v.engine)]];
       try {
@@ -2982,6 +4627,7 @@ PANEL = r"""<!doctype html>
       try {
         applyTheme($("set-theme").value, false);
         const payload = {
+          backend: $("set-backend").value,
           kv: $("set-kv").value, mtp: $("set-mtp").value, vision: $("set-vision").value,
           parallel: Number($("set-parallel").value), effort: $("set-effort").value,
           idle: String($("set-idle").value), default_model: $("set-model").value,
@@ -2990,6 +4636,9 @@ PANEL = r"""<!doctype html>
         const saved = await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" },
                                                    body: JSON.stringify(payload) });
         applySettings(saved);
+        const was = backend;
+        backend = saved.backend === "strata" ? "strata" : "basalt";
+        if (was !== backend) { bLoaded = false; applyBackend(true); }
         $("set-saved").dataset.s = "ok"; $("set-saved").textContent = "saved";
         st.textContent = "Saved " + new Date().toLocaleTimeString() + ".";
         $("set-status").textContent = "Launch defaults saved. They are used by start requests that do not name them.";
@@ -3122,6 +4771,10 @@ PANEL = r"""<!doctype html>
         const b = document.createElement("span"); b.className = "badge";
         b.dataset.s = "ok"; b.textContent = "installed"; head.appendChild(b);
       }
+      if (m.hf) {
+        const b = document.createElement("span"); b.className = "badge";
+        b.textContent = "GSQ-RCO"; head.appendChild(b);
+      }
       if (m.recommended) {
         const b = document.createElement("span"); b.className = "badge rec";
         b.textContent = "recommended"; head.appendChild(b);
@@ -3206,13 +4859,29 @@ PANEL = r"""<!doctype html>
   async function loadCatalog() {
     try {
       catData = await api("/api/catalog");
-      drawCatHeader(); drawCatFamilies(); drawCatModels();
+      drawCatHeader(); drawCatFamilies(); drawCatModels(); drawBasaltOffers(catData);
       const st = await api("/api/install/state");
       if (st.installing) { showInstall(st); startInstallPoll(); }
     } catch (e) {
       $("cat-count").textContent = "unavailable";
       $("cat-chips").innerHTML = '<span class="muted">Could not load the catalog: ' + escH(e.message) + '</span>';
+      drawBasaltOffers(null);
     }
+  }
+
+  function drawBasaltOffers(d) {
+    const body = $("basalt-offers");
+    if (!body) return;
+    const packs = (d && d.basalt_packs) || [];
+    if (!packs.length) {
+      body.innerHTML = '<tr><td colspan="3" class="muted">Qwen3.8-FN-NVFP4-DQ6_K 122.6 GiB, UD-Q6_K_XL 161.2 GiB, Q8_0 179.0 GiB</td></tr>';
+      return;
+    }
+    body.innerHTML = packs.map((p) =>
+      "<tr><td><b>" + escH(p.name) + "</b></td><td class=\"n\">" + fmtN(p.gib, 1) +
+      " GiB</td><td>" + escH(p.note) + "</td></tr>").join("");
+    if (d && d.basalt_link && $("basalt-hf")) $("basalt-hf").href = d.basalt_link;
+    $("basalt-offers-badge").textContent = packs.length + " known";
   }
 
   $("cat-rec").onclick = () => {
@@ -3751,7 +5420,7 @@ PANEL = r"""<!doctype html>
     }
     const s = agHealth.strata || {}, o = agHealth.opencode || {}, q = agHealth.queue || {};
     kvRows(kv, [
-      ["Strata", (s.up ? "up" : "down") + (s.model ? " - " + String(s.model) : "") +
+      ["Local model", (s.up ? "up" : "down") + (s.model ? " - " + String(s.model) : "") +
                  (s.context ? " - " + tokText(s.context) : "")],
       ["OpenCode", (o.up ? "up" : "down") + (o.port ? " - port " + o.port : "") +
                    (o.pid != null ? " - pid " + o.pid : "")],
@@ -3932,7 +5601,56 @@ PANEL = r"""<!doctype html>
     await refreshAgents();
     if (!agHealth) { loadAgentConfig(); loadAgentClients(); loadAgentPolicies(); }
     refreshAgentLogs();
+    loadAgBasalt();
   }
+
+  async function loadAgBasalt() {
+    const badge = $("ag-basalt-badge");
+    try {
+      const [bs, oc] = await Promise.all([api("/api/backend/status"), api("/api/opencode")]);
+      const first = (bs.models || [])[0];
+      const id = first ? first.id : ((bs.pack && bs.pack.name) || "--");
+      kvRows($("ag-basalt-kv"), [
+        ["Backend", bs.backend + " - " + (bs.up ? "up" : "down")],
+        ["baseURL", (bs.url || "http://127.0.0.1:8080") + "/v1"],
+        ["Model id", id],
+        ["OpenCode", oc.basalt_provider ? ("basalt/" + ((oc.basalt_models || [])[0] || id)) : "not synced"],
+        ["Default", oc.default_model || "--"]
+      ]);
+      badge.dataset.s = bs.up ? "ok" : "idle";
+      badge.textContent = bs.up ? "up" : "down";
+    } catch (e) {
+      badge.dataset.s = "bad"; badge.textContent = "error";
+      $("ag-basalt-msg").textContent = "Could not read the backend status: " + e.message;
+    }
+  }
+
+  $("ag-basalt-model").onclick = async () => {
+    const b = $("ag-basalt-model"); b.disabled = true;
+    $("ag-basalt-msg").textContent = "Setting the daemon model...";
+    try {
+      const r = await api("/api/backend/agent-model", { method: "POST" });
+      $("ag-basalt-msg").textContent = "Daemon model set to " + r.model + ".";
+      agDeepLoaded = false; refreshAgents();
+    } catch (e) {
+      $("ag-basalt-msg").textContent = "Daemon model failed: " + basaltErr(e);
+    }
+    b.disabled = false;
+  };
+  $("ag-oc-sync").onclick = async () => {
+    const b = $("ag-oc-sync"); b.disabled = true;
+    $("ag-basalt-msg").textContent = "Writing opencode.json...";
+    try {
+      const r = await api("/api/backend/opencode-sync", { method: "POST" });
+      $("ag-basalt-msg").textContent = "Wrote " + r.model + " to " + r.config + " (backup " + r.backup + ").";
+      $("ag-basalt-json").hidden = false;
+      $("ag-basalt-json").textContent = JSON.stringify(r.provider, null, 2);
+      loadAgBasalt(); loadOpencode();
+    } catch (e) {
+      $("ag-basalt-msg").textContent = "Sync failed: " + basaltErr(e);
+    }
+    b.disabled = false;
+  };
 
   function agCfgOf(d) { return (d && (d.config || d)) || {}; }
 
@@ -4228,6 +5946,9 @@ PANEL = r"""<!doctype html>
       const s = await api("/api/settings");
       const cur = document.documentElement.dataset.theme === "light" ? "light" : "dark";
       if (s && s.theme && s.theme !== cur) applyTheme(s.theme, false);
+      if (s && s.backend) backend = s.backend === "strata" ? "strata" : "basalt";
+      applyBasaltSettings(s);
+      applyBackend(true);
     } catch (e) {}
   }
 
@@ -4237,6 +5958,7 @@ PANEL = r"""<!doctype html>
   loadPanel(); refresh();
   setInterval(refresh, 2500);
   setInterval(loadOpencode, 30000);
+  setInterval(() => { if (backend === "basalt" && currentTab === "models") { loadPacks(); loadBackendStatus(); } }, 15000);
 })();
 </script>
 </body></html>
@@ -4272,8 +5994,11 @@ class Handler(BaseHTTPRequestHandler):
         self._send(json.dumps(obj).encode(), "application/json", code)
 
     def _proxy(self, method, path, body=None, timeout=15):
-        req = urllib.request.Request(ENGINE + path, data=body, method=method)
+        req = urllib.request.Request(backend_url() + path, data=body, method=method)
         req.add_header("Content-Type", "application/json")
+        req.add_header("Accept", "application/json")
+        for k, v in _backend_headers().items():
+            req.add_header(k, v)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 self._send(r.read(), "application/json", r.status)
@@ -4287,6 +6012,24 @@ class Handler(BaseHTTPRequestHandler):
             down = isinstance(e, urllib.error.URLError)
             self._json({"error": "engine-not-running" if down else "engine-error",
                         "detail": str(e)}, 503 if down else 502)
+
+    def _backend_proxy(self, path, timeout=4):
+        """GET a Basalt JSON endpoint through the helper (api-key added when set)."""
+        req = urllib.request.Request(backend_url() + path, method="GET")
+        req.add_header("Accept", "application/json")
+        for k, v in _backend_headers().items():
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                self._send(r.read(), "application/json", r.status)
+        except urllib.error.HTTPError as e:
+            try:
+                data = e.read()
+            except Exception:
+                data = b'{"error":"upstream error"}'
+            self._send(data, "application/json", e.code)
+        except Exception as e:  # noqa: BLE001
+            self._json({"error": "backend-not-running", "detail": str(e)}, 503)
 
     def _mcp_disabled(self):
         if not mcp_enabled():
@@ -4319,8 +6062,24 @@ class Handler(BaseHTTPRequestHandler):
                             "contexts": m["ctx"], "max_context": max(m["ctx"]),
                             "est": m.get("est", {})})
             return self._json({"models": out, "hidden_count": len(hidden)})
+        if path == "/api/backend/status":
+            return self._json(backend_status_payload())
+        if path == "/api/backend/packs":
+            return self._json(basalt_packs_payload())
+        if path == "/api/backend/logs":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                n = max(1, min(2000, int((q.get("tail") or ["200"])[0])))
+            except (TypeError, ValueError):
+                n = 200
+            return self._json(basalt_logs_payload(n))
+        if path == "/api/basalt/metrics":
+            return self._backend_proxy("/metrics")
+        if path == "/api/basalt/health":
+            return self._backend_proxy("/health")
         if path == "/api/state":
             st = engine_status()
+            be = load_settings().get("backend", "basalt")
             with lock:
                 starting = state["starting"]
                 rc = state["rc"]
@@ -4328,7 +6087,8 @@ class Handler(BaseHTTPRequestHandler):
                 cur = by_api(st.get("model_id")) if st.get("serving") else None
                 if st["serving"]:
                     last_serving.update(seen=True,
-                                        key=(cur["key"] if cur else last_serving["key"]),
+                                        key=(st.get("model_id") if be == "basalt"
+                                             else (cur["key"] if cur else last_serving["key"])),
                                         api=st.get("model_id"),
                                         context=st.get("context") or 0)
                 crashed = bool(last_serving["seen"]) and not st["serving"] and not starting
@@ -4336,7 +6096,8 @@ class Handler(BaseHTTPRequestHandler):
                          "context": last_serving["context"]}
                         if last_serving["seen"] else None)
             out = {"serving": st["serving"], "model_id": st["model_id"],
-                   "context": st["context"], "model_key": cur["key"] if cur else key,
+                   "context": st["context"], "backend": be, "served": st.get("engine"),
+                   "model_key": (st.get("model_id") if be == "basalt" else (cur["key"] if cur else key)),
                    "starting": starting, "last_rc": rc, "crashed": crashed, "last": last}
             if starting:
                 out["log_tail"] = tail()
@@ -4515,14 +6276,20 @@ class Handler(BaseHTTPRequestHandler):
                 st = engine_status()
                 if not st.get("serving") or not st.get("model_id"):
                     return self._json({"error": "engine-not-running"}, 503)
+                be = load_settings().get("backend", "basalt")
+                if be == "basalt":
+                    eff = "none" if eff == "off" else eff
                 payload_obj = {"model": st["model_id"], "messages": msgs,
                                "max_tokens": mt, "temperature": temp,
                                "reasoning_effort": eff, "stream": True}
-                upstream_url = ENGINE + "/v1/chat/completions"
+                upstream_url = backend_url() + "/v1/chat/completions"
                 upstream_err = "engine-not-running"
             payload = json.dumps(payload_obj).encode()
             req = urllib.request.Request(upstream_url, data=payload, method="POST")
             req.add_header("Content-Type", "application/json")
+            if target != "cloud":
+                for k, v in _backend_headers().items():
+                    req.add_header(k, v)
             try:
                 upstream = urllib.request.urlopen(req, timeout=900)
             except urllib.error.HTTPError as e:
@@ -4704,6 +6471,14 @@ class Handler(BaseHTTPRequestHandler):
             if "default_context" not in body:
                 m = by_key(model_key)
                 out["default_context"] = min(m["ctx"], key=lambda c: abs(c - out["default_context"]))
+            if ("basalt_host" in body or "basalt_port" in body) and "backend_url" not in body:
+                out["backend_url"] = _backend_url_for(out)
+            if out.get("backend") == "basalt" and any(
+                    k in body for k in ("backend", "basalt_app", "basalt_exe",
+                                        "basalt_models", "basalt_config")):
+                problems = _basalt_path_problems(out)
+                if problems:
+                    return self._json({"error": "basalt paths", "problems": problems}, 400)
             if not save_settings(out):
                 return self._json({"error": "could not save settings.json"}, 500)
             return self._json(out)
@@ -4718,6 +6493,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/open-folder":
             which = str(body.get("which") or "")
             target = FOLDERS.get(which)
+            if which == "basalt_app":
+                target = load_settings().get("basalt_app")
+            elif which == "basalt_models":
+                target = load_settings().get("basalt_models")
             if not target:
                 return self._json({"error": "unknown folder"}, 400)
             try:
@@ -4729,6 +6508,13 @@ class Handler(BaseHTTPRequestHandler):
             entry = find_catalog(str(body.get("family") or ""), str(body.get("build") or ""))
             if not entry:
                 return self._json({"error": "unknown family/build"}, 400)
+            folder = hf_dir(entry) if entry.get("hf") else None
+            if entry.get("hf") and bool(body.get("dry_run")):
+                return self._json({"ok": True, "dry_run": True,
+                                   "family": entry["install_family"],
+                                   "build": entry["install_model"],
+                                   "folder": folder, "files": hf_plan(entry),
+                                   "install_cmd": install_line(entry, folder)})
             try:
                 free = shutil.disk_usage(DATA).free / 1e9
             except OSError:
@@ -4747,11 +6533,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"accepted": True, "name": name,
                                "family": entry["install_family"],
                                "build": entry["install_model"],
+                               "folder": folder,
                                "log": INSTALL_LOG}, 202)
         if path == "/api/start":
             m = by_key(str(body.get("model") or ""))
             if not m:
                 return self._json({"error": "unknown model"}, 400)
+            if m.get("hf") and not os.path.isfile(os.path.join(m["path"], m["shard1"])):
+                return self._json({"error": "not-installed",
+                                   "hint": "Install it from Get more first."}, 409)
             try:
                 want = int(body.get("context") or 262144)
             except Exception:
@@ -4781,6 +6571,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"stopped": True})
             except Exception as e:  # noqa: BLE001
                 return self._json({"error": str(e)}, 500)
+        if path == "/api/backend/start":
+            payload, code = basalt_start_payload(body)
+            return self._json(payload, code)
+        if path == "/api/backend/stop":
+            return self._json(basalt_stop())
+        if path == "/api/backend/select":
+            payload, code = basalt_apply_panel(body, select=True)
+            return self._json(payload, code)
+        if path == "/api/backend/config":
+            payload, code = basalt_apply_panel(body)
+            return self._json(payload, code)
+        if path == "/api/backend/agent-model":
+            payload, code = basalt_agent_model()
+            return self._json(payload, code)
+        if path == "/api/backend/opencode-sync":
+            payload, code = opencode_basalt_sync()
+            return self._json(payload, code)
         if path.startswith("/api/mcp/"):
             if self._mcp_disabled():
                 return
