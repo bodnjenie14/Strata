@@ -6,5 +6,5 @@ if exist "G:\qwen\panel\helper.pid" (
   taskkill /PID %PID% /F >nul 2>nul
   del "G:\qwen\panel\helper.pid" >nul 2>nul
 )
-powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*panel\server.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" >nul 2>nul
+powershell -NoProfile -Command "Get-Process pythonw -ErrorAction SilentlyContinue | Stop-Process -Force" >nul 2>nul
 endlocal
