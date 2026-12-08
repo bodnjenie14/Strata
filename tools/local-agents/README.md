@@ -9,6 +9,7 @@ worker against Basalt (or Strata). No paid or cloud fallback.
 | `server.js` | MCP stdio adapter (12 tools); posts connect/call/heartbeat events to the panel |
 | `agentd.js` | Persistent daemon: queue, per-repo locks, OpenCode worker, token accounting, on-demand model lifecycle |
 | `mcpctl.py` | Small stdlib CLI: `boot`, `status`, `events`, `logs`, `open` |
+| `refresh-antigravity-tools.js` | Regenerates Antigravity's per-tool cache + picks up new tools |
 | `start-agentd.bat` / `stop-agentd.bat` | Idempotent daemon launcher/stopper |
 | `model-selftest.js` | Model lifecycle test (status, stop, start+wait) |
 | `mcp-ondemand-test.js` | End-to-end job test: model loads for the job, frees after idle |
@@ -50,6 +51,11 @@ Config** card exposes the same settings.
 The panel's **MCP** tab shows active/idle stdio clients, recent tool calls,
 daemon/OpenCode/model lifecycle, queue and live output. Events are kept in
 memory and appended to `G:\qwen\logs\mcp-events.jsonl` (rotated at 5 MB).
+
+Antigravity caches one JSON per tool and reads
+`~/.gemini/antigravity/mcp/local-qwen-agents/instructions.md` plus
+`~/.gemini/config/memory.txt`. After adding MCP tools, run
+`node tools\local-agents\refresh-antigravity-tools.js` to refresh the cache.
 The daemon and OpenCode logs remain in `G:\qwen\logs\agentd.out.log` and
 `G:\qwen\logs\opencode-agentd.log`.
 
@@ -77,5 +83,6 @@ client, as the protocol requires.
 node tools\local-agents\mcp-selftest.js
 node tools\local-agents\model-selftest.js
 node tools\local-agents\mcp-ondemand-test.js
+node tools\local-agents\refresh-antigravity-tools.js
 python tools\local-agents\mcpctl.py status
 ```
